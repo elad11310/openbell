@@ -33,6 +33,7 @@ class MarketCalendar:
 
     def __init__(self) -> None:
         # Loading a calendar takes a moment, so it is done once per instance.
+        # That library ships the real NYSE holiday and early-close schedule, so you don’t maintain any dates yourself
         self._cal = xcals.get_calendar("XNYS")
 
     def _session(self, label) -> Session:

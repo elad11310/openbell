@@ -2,6 +2,10 @@
 historical replays. Each bar is expanded into four ticks so stops and targets are
 checked inside the bar (low first on up-bars, high first on down-bars).
 
+A replay runs your real engine over past market days, as if they were happening live.
+
+  python -m openbell replay --start 2026-03-02 --end 2026-10-30 does this for each trading day in the range (openbell/__main__.py:89):
+
 WHAT: * `contexts_for`   builds each symbol's DailyContext using only data from BEFORE
                          the session (also used by the live runner);
       * `replay_session` plays one session's minute bars through the Engine;
