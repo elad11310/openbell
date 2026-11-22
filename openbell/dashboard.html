@@ -203,11 +203,15 @@ function render(s) {
   const dot = open ? (s.feed_ok && !s.halted ? "on" : "warn") : "";
   // While trading live: which names stream in real time and which are polled (feeds.py).
   const fd = s.feeds;
+  // Live run: which feed the daily bars (indicators, scanner) came from; IEX means SIP was refused.
+  const df = s.daily_feed;
+  const dfText = df && df.feeds.length ? `Daily bars ${df.feeds.map(f => esc(f.toUpperCase())).join(" + ")}${df.fallback ? " (SIP refused)" : ""}` : "";
   $("status").innerHTML =
     `<span class="pill"><span class="dot ${dot}"></span>${open ? "Market open" : "Market closed"}</span>` +
     `<span>${esc(s.status)}${when ? " · " + when : ""}</span>` +
     `<span>${clock(s.now, "America/New_York")} New York · ${clock(s.now, TZ)} local</span>` +
     `<span>Agent ${s.agent_active ? "on" : "off"}</span>` +
+    (dfText ? `<span>${dfText}</span>` : "") +
     (fd ? `<span>Data ${fd.stream.length} live · ${fd.poll.length} polled</span>` : "");
   const b = $("banner"), msgs = [];
   if (s.halted) msgs.push("Daily loss limit reached. No new entries today.");

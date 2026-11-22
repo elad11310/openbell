@@ -85,6 +85,9 @@ def create_app(engine: Engine, journal: Journal, cfg: Config, info: dict,
             # Live run, while trading: which names stream in real time and which are
             # polled (see feeds.py). None otherwise; the page then hides the column.
             "feeds": info.get("feeds"),
+            # Live run: which feed today's daily bars (indicators, scanner) came from,
+            # {"feeds": ["sip"], "fallback": False}. None in sim/replay or before the scan.
+            "daily_feed": info.get("daily_feed"),
             "stats": journal.stats(),
             "trades": journal.trades(limit=25),
             "events": journal.rows("SELECT ts, kind, symbol, message FROM events "

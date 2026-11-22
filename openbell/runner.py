@@ -127,27 +127,73 @@ class LiveRunner:
                     # Anything else: record it, wait, and start the loop again. The next
                     # pass re-reads the calendar, so a mid-session retry resumes trading
                     # (prepare handles the mid-session rebuild).
+                    # A subtle risk in this design
+                    # Not every exception is necessarily transient.
+
+                    # For example, a programming bug that consistently throws AttributeError might cause OpenBell to retry indefinitely every 30 seconds.
+
+                    # A more mature system might classify errors into:
+                    # - Transient network failures.
+                    # - Rate-limit failures.
+                    # - Configuration errors.
+                    # - Data integrity errors.
+                    # - Unexpected programming defects.
+                    # Each category could have a different recovery policy.
+
+                    # Another important issue is that the journal write inside the exception handler could itself fail. 
+                    # If that happens, the recovery path may terminate unexpectedly.
+
+                    # We'll revisit this during the production-hardening phase.                    
                     log.exception("session loop error; retrying in 30s")
                     self.journal.event(utcnow(), "ERROR", "", f"{type(e).__name__}: {e}")
                     await asyncio.sleep(30)
         finally:
             # Shut the web server down cleanly whatever ended the loop.
+            # There is a subtle distinction between requesting shutdown and guaranteeing shutdown: 
+            # if the server task is stuck or has already failed, await api can still raise or wait unexpectedly.
+            # In production, shutdown often needs explicit timeouts and careful cancellation handling.
             server.should_exit = True
             await api
 
     async def _daily(self, symbols: list, sess: Session) -> dict:
         """Daily bars for `symbols`: ~420 calendar days (enough for EMA50 and the scanner's
         3-month strength), ending 12 hours before the open so only completed bars are used."""
+        # Suppose you have 450 symbols.
+        # First iteration: symbols 0–199.
+        # Second iteration: symbols 200–399.
+        # Third iteration: symbols 400–449.
         start, end = sess.open - timedelta(days=420), sess.open - timedelta(hours=12)
         out: dict = {}
+        used: set = set()            # feeds the bars actually came from ("sip", "iex")
+        refused = None               # SIP's refusal message, if it fell back
         for i in range(0, len(symbols), 200):
             chunk = symbols[i:i + 200]
             try:   # consolidated history is free once it is older than 15 minutes
+                   # Notice that your Python implementation processes batches sequentially. It doesn't fetch all batches concurrently.
+                   #This can simplify API rate-limit management, although it may increase preparation time.
                 out.update(await self.data.bars(chunk, "1Day", start, end, feed="sip"))
-            except FatalFeedError:
+                   # example of result :  
+                   # batch1 = {
+                   #     "NVDA": [bar1, bar2],
+                   #     "AMD": [bar3, bar4]
+                   # }
+
+                   # batch2 = {
+                   #     "MU": [bar5, bar6]
+                   # }
+                   # Unlike append(), dict.update() merges key-value pairs into a dictionary. If the same key occurs again, its previous value is replaced.
+                used.add("sip")
+            except FatalFeedError as e:
                 # If this account cannot read SIP at all, fall back to the configured feed
                 # (IEX). Its volumes are smaller, but prices are fine for indicators.
                 out.update(await self.data.bars(chunk, "1Day", start, end))
+                used.add(self.data.feed)
+                refused = str(e)
+        # Shown on the dashboard, so it is clear which feed the indicators were built from.
+        self.info["daily_feed"] = {"feeds": sorted(used), "fallback": refused is not None}
+        if refused:
+            self.journal.event(utcnow(), "WARN", "", f"daily bars: SIP refused, used "
+                               f"{self.data.feed.upper()} instead ({refused[:120]})")
         return out
 
     async def build_watchlist(self, sess: Session) -> tuple:

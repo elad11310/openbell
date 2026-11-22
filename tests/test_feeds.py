@@ -249,3 +249,26 @@ def test_config_limits_the_stream_not_the_watchlist():
     cfg.feed.poll_seconds = 0.5
     with pytest.raises(ValueError, match="poll_seconds"):
         cfg.validate()
+
+
+def test_daily_bars_report_which_feed_they_came_from(tmp_path, monkeypatch):
+    # The dashboard shows whether the daily bars came from SIP or from the IEX fallback.
+    r = make_runner(tmp_path, monkeypatch)
+    now = datetime(2026, 11, 18, 14, 30, tzinfo=timezone.utc)
+    sess = Session(now.date(), now, now + timedelta(hours=6, minutes=30))
+    sip_ok = True
+
+    async def bars(symbols, timeframe, start, end, feed=None):
+        if feed == "sip" and not sip_ok:
+            raise FatalFeedError("subscription does not permit querying recent SIP data")
+        return {s: [] for s in symbols}
+
+    r.data.bars = bars
+    asyncio.run(r._daily(["AAA", "SPY"], sess))
+    assert r.info["daily_feed"] == {"feeds": ["sip"], "fallback": False}
+
+    sip_ok = False
+    asyncio.run(r._daily(["AAA", "SPY"], sess))
+    assert r.info["daily_feed"] == {"feeds": ["iex"], "fallback": True}
+    warns = [x["message"] for x in r.journal.rows("SELECT message FROM events WHERE kind='WARN'")]
+    assert any("SIP refused" in m for m in warns)
