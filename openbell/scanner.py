@@ -58,6 +58,7 @@ class Candidate:
     headlines: list = field(default_factory=list)  # up to 4 recent headlines
     profitable: Optional[bool] = None              # from Finnhub; None = unknown
     earnings_in_days: Optional[int] = None         # sessions until the next report
+    earnings_timing: Optional[str] = None          # "before_open" | "after_close" | "during_market"
     decision: str = "approve"     # "approve" or "reject" after the gate
     reason: str = ""              # the agent's (or fallback's) reason
     picked: bool = False          # made it onto today's watchlist

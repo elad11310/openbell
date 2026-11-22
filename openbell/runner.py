@@ -228,11 +228,15 @@ class LiveRunner:
                 cands = scanner.scan(self.cfg, {s: daily.get(s, []) for s in universe},
                                      daily.get(bench, []), pre, news, fresh_since)
                 names = [c.symbol for c in cands]
-                earn = await self.finnhub.earnings(sess.day)
+                cal = await self.finnhub.earnings_calendar(sess.day)    # symbol -> (date, timing)
+                earn = {s: d for s, (d, _) in cal.items()}
                 profit = await self.finnhub.profitable(names)
                 for c in cands:
                     c.profitable = profit.get(c.symbol)
                     c.earnings_in_days = self._sessions_until(sess, earn.get(c.symbol))
+                    # Before the open / after the close: tells the agent whether today's
+                    # report is already out (an intraday catalyst) or still pending.
+                    c.earnings_timing = cal[c.symbol][1] if c.symbol in cal else None
                 # The model call is blocking; run it in a worker thread.
                 decisions = await asyncio.to_thread(self.agent.select, cands)
                 picks = scanner.apply_decisions(cands, decisions, slots, set(held))

@@ -253,9 +253,12 @@ class StubData:
 
 
 class StubFinnhub:
-    """HOTA reports tomorrow; everything is profitable."""
+    """HOTA reports tomorrow before the open; everything is profitable."""
     async def earnings(self, start, days=14):
-        return {"HOTA": start + timedelta(days=1)}
+        return {s: d for s, (d, _) in (await self.earnings_calendar(start, days)).items()}
+
+    async def earnings_calendar(self, start, days=14):
+        return {"HOTA": (start + timedelta(days=1), "before_open")}
 
     async def profitable(self, symbols):
         return {s: True for s in symbols}
@@ -328,6 +331,7 @@ def test_live_premarket_scan_end_to_end(tmp_path, monkeypatch):
     assert rows["HOTE"]["headlines"] == ["HOTE raises guidance"] and rows["HOTE"]["profitable"] == 1
     assert rows["HOTE"]["metrics"]["fresh_news"] and rows["HOTE"]["metrics"]["gap_pct"] is None
     assert rows["HOTA"]["earnings_in_days"] == 1
+    assert {c.symbol: c.earnings_timing for c in r.agent.seen}["HOTA"] == "before_open"
     assert r.agent.seen[0].headlines                                 # agent saw the enrichment
     assert r.engine.status == "ready" and r.journal.rows("SELECT * FROM events WHERE kind='SCAN'")
     # the weekly universe is cached: a second morning does not rebuild it

@@ -88,6 +88,8 @@ def test_rest_clients_parse_and_paginate(wired):
         assert await wired.premarket(["NVDA"], now - timedelta(minutes=5), now) is None   # window too young
         fh = Finnhub("k")
         assert list(await fh.earnings(now.date())) == ["NVDA"]                  # "BAD" (no date) skipped
+        cal = await fh.earnings_calendar(now.date())
+        assert cal["NVDA"][1] == "after_close"                                  # Finnhub "amc"
         return fh
     asyncio.run(go())
 

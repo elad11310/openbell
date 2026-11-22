@@ -95,6 +95,17 @@ def test_select_uses_schema_and_parses_list_reply():
     assert sent["output_config"]["effort"] == "medium"
 
 
+def test_select_sends_earnings_timing_and_kind_rules():
+    a = agent_with(reply(json.dumps({"decisions": [{"ticker": "AAA", "approve": True, "reason": "ok"}]})))
+    c = Candidate("AAA", "INTRADAY", 1.0, rank=1, earnings_in_days=0, earnings_timing="before_open")
+    a.select([c])
+    sent = a.client.requests[0]
+    row = json.loads(sent["messages"][0]["content"])[0]
+    assert row["kind"] == "INTRADAY" and row["earnings_in_sessions"] == 0
+    assert row["earnings_timing"] == "before_open"
+    assert "INTRADAY: positions are always closed" in str(sent["system"])
+
+
 def test_select_cut_off_reply_falls_back_and_logs_why(caplog):
     a = agent_with(reply('{"decisions": [{"ticker": "AAA", "approve": true', "max_tokens"))
     with caplog.at_level(logging.WARNING, logger="openbell.agent"):

@@ -2,12 +2,14 @@
 Everything here degrades to 'unknown' on any error or when no key is set.
 
 WHAT: `Finnhub.earnings()` returns each symbol's next report date in the coming two
-      weeks; `Finnhub.profitable()` says whether each candidate is profitable on a
+      weeks (`earnings_calendar()` adds whether it is before the open or after the
+      close); `Finnhub.profitable()` says whether each candidate is profitable on a
       trailing-twelve-month basis.
 HOW:  Plain async HTTP calls to the Finnhub REST API with `httpx`. Every method returns
       an empty dict (meaning "unknown") when there is no key or anything goes wrong.
 WHY:  * Earnings dates feed the engine's swing blackout: no new multi-day position just
-        before a report, which can gap the stock past any stop.
+        before a report, which can gap the stock past any stop. The agent gate also
+        sees them, with the timing, to tell an intraday catalyst from a pending risk.
       * Profitability is extra context for the agent gate (e.g. hype on a loss-maker).
       Both are nice-to-have, never required, so a missing key or a Finnhub outage must
       never stop the scan; hence the "degrade to unknown" design.
@@ -23,6 +25,9 @@ import httpx
 
 log = logging.getLogger("openbell.finnhub")
 BASE = "https://finnhub.io/api/v1"           # module-level so tests can redirect it
+# Finnhub's "hour" field: bmo = before market open, amc = after market close,
+# dmh = during market hours. Empty or anything else = unknown (None).
+TIMING = {"bmo": "before_open", "amc": "after_close", "dmh": "during_market"}
 
 
 class Finnhub:
@@ -35,6 +40,14 @@ class Finnhub:
 
     async def earnings(self, start: date, days: int = 14) -> dict:
         """symbol -> next report date within the window."""
+        return {sym: d for sym, (d, _) in (await self.earnings_calendar(start, days)).items()}
+
+    async def earnings_calendar(self, start: date, days: int = 14) -> dict:
+        """symbol -> (next report date, timing) within the window.
+
+        timing is "before_open", "after_close", "during_market" or None (unknown). It
+        matters to the agent gate: a report released before today's open is already
+        known (a catalyst for an intraday trade), one due after the close is not."""
         if not self.active:
             return {}
         try:
@@ -51,9 +64,9 @@ class Finnhub:
                     except (KeyError, ValueError, TypeError):   # missing or malformed date: skip the row
                         continue
                     # Keep the EARLIEST future date per symbol (the calendar can list
-                    # several rows for one company).
-                    if d >= start and (row["symbol"] not in out or d < out[row["symbol"]]):
-                        out[row["symbol"]] = d
+                    # several rows for one company), together with that report's timing.
+                    if d >= start and (row["symbol"] not in out or d < out[row["symbol"]][0]):
+                        out[row["symbol"]] = (d, TIMING.get(row.get("hour") or ""))
                 return out
         except Exception as e:
             log.warning("earnings calendar unavailable (%s)", type(e).__name__)
