@@ -47,10 +47,10 @@ from .engine import Engine
 from .feeds import EPOCH, Poller, completed_until, plan_feeds
 from .journal import Journal
 from .market_calendar import MarketCalendar, NY
-from .models import Tick, Session
+from .models import DayPlan, Tick, Session
 from . import scanner
 from .finnhub import Finnhub
-from .replay import contexts_for
+from .replay import bar_ticks, contexts_for
 
 log = logging.getLogger("openbell.runner")
 
@@ -272,7 +272,21 @@ class LiveRunner:
         """Pre-market: watchlist -> daily contexts -> agent plan -> engine.start_day.
         Also handles a start in the middle of the session (see the last block)."""
         self.engine.status = "scanning"
-        watch, daily, earn = await self.build_watchlist(sess)
+        day = sess.day.isoformat()
+        # A start after the open with this morning's watchlist and plan already saved is a
+        # restart: reuse both instead of scanning and asking the agent again. A new scan
+        # would bring new names (already above their swing triggers, so bought at once at
+        # a late price), and the agent can answer differently the second time.
+        saved = self.journal.day_setup(day) if utcnow() >= sess.open else None
+        if saved:
+            watch, plan_dict = saved
+            # Positions are always managed; normally they are already on the list.
+            watch = list(dict.fromkeys(list(self.engine.positions) + watch))
+            daily = await self._daily(list(dict.fromkeys(watch + [self.cfg.benchmark])), sess)
+            earn = await self.finnhub.earnings(sess.day)
+        else:
+            watch, daily, earn = await self.build_watchlist(sess)
+            self.journal.upsert_day(day, watchlist=watch)    # what a restart today will reuse
         self.universe = list(dict.fromkeys(watch + [self.cfg.benchmark]))
         self.last_bar = {}
         ctx = contexts_for(self.cfg, {s: daily.get(s, []) for s in self.universe}, sess)
@@ -281,10 +295,15 @@ class LiveRunner:
         missing = [s for s in watch if s not in ctx]
         if missing:
             self.journal.event(utcnow(), "WARN", "", "no daily history for: " + ", ".join(missing))
-        recent = self.journal.rows("SELECT day, pnl, trades FROM days WHERE end_equity IS NOT NULL "
-                                   "ORDER BY day DESC LIMIT 5")
-        plan = await asyncio.to_thread(self.agent.make_plan, sess, ctx, self.engine.snapshot(),
-                                       self.journal.stats(), recent)
+        if saved:
+            plan = DayPlan.from_dict(plan_dict)
+            self.journal.event(utcnow(), "INFO", "", f"restart: reusing this morning's watchlist "
+                               f"({len(watch)} names) and plan")
+        else:
+            recent = self.journal.rows("SELECT day, pnl, trades FROM days WHERE end_equity IS NOT NULL "
+                                       "ORDER BY day DESC LIMIT 5")
+            plan = await asyncio.to_thread(self.agent.make_plan, sess, ctx, self.engine.snapshot(),
+                                           self.journal.stats(), recent)
         self.engine.start_day(sess, ctx, plan, watch)
         if utcnow() > sess.open + timedelta(minutes=1):
             # started mid-session: rebuild VWAP / opening range from today's bars, no orders
@@ -296,10 +315,13 @@ class LiveRunner:
             # with the correct intraday state.
             # Finished minutes only: a half-built bar for the current minute would be
             # counted now and then again when the complete one arrives.
+            # Each bar goes in as four ticks (O, L/H, H/L, C), as in a replay, so a swing
+            # trigger touched only at a bar's high is seen and marked as missed.
             bars = await self.data.bars(self.universe, "1Min", sess.open, completed_until(utcnow()))
             self.engine.warmup = True
             for b in sorted((b for v in bars.values() for b in v), key=lambda x: x.ts):
-                self.engine.on_tick(Tick(b.symbol, b.ts, b.c))
+                for t in bar_ticks(b):
+                    self.engine.on_tick(t)
                 self.deliver(b)
             self.engine.warmup = False
             self.journal.event(utcnow(), "INFO", "", "started mid-session; state rebuilt from today's bars")

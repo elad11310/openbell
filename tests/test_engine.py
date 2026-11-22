@@ -240,6 +240,76 @@ def test_plan_restricts_but_never_raises_risk(tmp_path):
         parse_plan('{"regime":"risk_on","risk_multiplier":0.5,"symbols":[{"ticker":"AAA"', ["AAA"])
 
 
+def test_plan_session_switches_stop_new_entries_only(tmp_path):
+    cfg, j, e = make(tmp_path, max_position_pct=100)
+    e.start_day(SESS, {"AAA": ctx(trigger=101.0), "BBB": ctx("BBB")}, DayPlan(), ["AAA", "BBB"])
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=6), 101.2))      # swing entry on a normal plan
+    assert e.positions["AAA"].strategy == "SWING"
+    e.end_day()
+    # Next day the agent switches both strategies off: no new ORB or swing entry anywhere,
+    # but the swing position from yesterday is still managed (its stop still works).
+    d2 = Session(SESS.day + timedelta(days=1), OPEN + timedelta(days=1), SESS.close + timedelta(days=1))
+    e.start_day(d2, {"AAA": ctx(), "BBB": ctx("BBB", trigger=101.0)},
+                DayPlan(allow_intraday=False, allow_swing=False), ["AAA", "BBB"])
+    assert not e.can_still_enter("BBB")
+    for i in range(15):
+        e.on_bar(Bar("BBB", d2.open + timedelta(minutes=i), 100, 101, 99.5, 100.5, 1000))
+    e.on_bar(Bar("BBB", d2.open + timedelta(minutes=15), 100.5, 101.6, 100.4, 101.5, 2000))   # breakout
+    e.on_tick(Tick("BBB", d2.open + timedelta(minutes=17), 101.2))                            # swing trigger
+    assert set(e.positions) == {"AAA"}
+    skips = [r["message"] for r in j.rows("SELECT message FROM events WHERE kind='SKIP'")]
+    assert skips == ["ORB: intraday off in today's plan", "SWING: swing off in today's plan"]
+    e.on_tick(Tick("AAA", d2.open + timedelta(minutes=20), 97.0))   # below the 97.2 stop
+    assert not e.positions and j.trades()[0]["exit_reason"] == "stop"
+
+
+def test_parse_plan_session_switches_only_switch_off():
+    p = parse_plan('{"allow_intraday": false, "allow_swing": true}', [])
+    assert (p.allow_intraday, p.allow_swing) == (False, True)
+    assert parse_plan('{}', []).allow_intraday is True                       # missing -> on
+    assert parse_plan('{"allow_swing": "false"}', []).allow_swing is True    # only a real false
+    # The plan survives the trip through the journal (a restart reuses it).
+    plan = DayPlan(regime="risk_off", risk_multiplier=0.4, allow_intraday=False, source="agent",
+                   symbols={"AAA": SymbolPlan(allow_swing=False, note="x")}, summary="s")
+    assert DayPlan.from_dict(plan.to_dict()) == plan
+    assert DayPlan.from_dict({"regime": "neutral"}).allow_swing is True      # plans saved before the field
+
+
+def test_warmup_marks_swing_triggers_already_reached(tmp_path):
+    cfg, j, e = make(tmp_path)
+    e.start_day(SESS, {"AAA": ctx(trigger=101.0), "BBB": ctx("BBB", trigger=101.0)}, DayPlan())
+    # Mid-session start: today's bars are replayed with warmup on. AAA reached its trigger
+    # at minute 10 (missed while the app was down); BBB only poked above it during the
+    # opening wait, when no entry would have been taken anyway.
+    e.warmup = True
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=10), 101.3))
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=11), 100.6))
+    e.on_tick(Tick("BBB", OPEN + timedelta(minutes=2), 101.3))
+    e.on_tick(Tick("BBB", OPEN + timedelta(minutes=11), 100.6))
+    e.warmup = False
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=12), 101.2))     # not bought late
+    e.on_tick(Tick("BBB", OPEN + timedelta(minutes=12), 101.2))     # a real crossing: bought
+    assert set(e.positions) == {"BBB"}
+    assert j.rows("SELECT symbol, message FROM events WHERE kind='SKIP'") == [
+        {"symbol": "AAA", "message": "SWING: trigger reached before a mid-session start"}]
+
+
+def test_journal_adds_new_columns_to_an_old_database(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE days (day TEXT PRIMARY KEY, start_equity REAL, end_equity REAL, pnl REAL, "
+                "trades INTEGER, benchmark_close REAL, plan TEXT, review TEXT)")
+    con.commit()
+    con.close()
+    j = Journal(path)
+    assert j.day_setup("2026-11-10") is None
+    j.upsert_day("2026-11-10", watchlist=["AAA"])
+    assert j.day_setup("2026-11-10") is None                        # no plan yet -> no reuse
+    j.upsert_day("2026-11-10", plan=DayPlan().to_dict())
+    assert j.day_setup("2026-11-10") == (["AAA"], DayPlan().to_dict())
+
+
 def test_max_positions_and_stale_feed(tmp_path):
     cfg, j, e = make(tmp_path, max_positions=1)
     e.start_day(SESS, {"AAA": ctx(trigger=101.0), "BBB": ctx("BBB", trigger=101.0)}, DayPlan())

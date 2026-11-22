@@ -59,6 +59,13 @@ the benchmark is in a downtrend or the account is in a losing streak.
 Reply with:
 - regime: "risk_on", "neutral" or "risk_off";
 - risk_multiplier: a number between 0 and 1 that scales every position size today;
+- allow_intraday and allow_swing: set one to false to switch that strategy off for the whole \
+session (no new entries on any symbol; open positions are still managed). Turn swing off when \
+the benchmark is in a downtrend (below its slow EMA with a negative 20-day return), because new \
+multi-day long positions fight the market. Turn intraday off only when the benchmark is in a clear \
+downtrend and the account is on a losing streak. For milder caution keep both true and lower \
+risk_multiplier instead. Turning a strategy off is a strong step: state the reason in the summary, \
+and make the summary agree with these two fields;
 - summary: two sentences at most;
 - symbols: only the tickers you restrict or want to comment on, each with allow_intraday, \
 allow_swing and a short note. Use an empty list if you have nothing to add."""
@@ -106,6 +113,8 @@ PLAN_SCHEMA = {
     "properties": {
         "regime": {"type": "string", "enum": ["risk_on", "neutral", "risk_off"]},
         "risk_multiplier": {"type": "number"},
+        "allow_intraday": {"type": "boolean"},   # whole-session switches; see PLAN_SYSTEM
+        "allow_swing": {"type": "boolean"},
         "summary": {"type": "string"},
         "symbols": {
             "type": "array",
@@ -122,7 +131,7 @@ PLAN_SCHEMA = {
             },
         },
     },
-    "required": ["regime", "risk_multiplier", "summary", "symbols"],
+    "required": ["regime", "risk_multiplier", "allow_intraday", "allow_swing", "summary", "symbols"],
     "additionalProperties": False,
 }
 
@@ -188,8 +197,12 @@ def parse_plan(text: str, symbols: list) -> DayPlan:
         raise ValueError("risk_multiplier is NaN")
     # Clamp to [0, 1]: 7 becomes 1 (cannot raise risk), -3 becomes 0 (no trading).
     # Text fields are length-capped so a runaway reply cannot bloat the database.
+    # The session switches can only turn a strategy OFF: anything but a real `false`
+    # (missing, null, a string) leaves it on, as in the default plan.
     plan = DayPlan(regime=regime, risk_multiplier=min(max(mult, 0.0), 1.0),
-                   summary=str(d.get("summary", ""))[:400], source="agent")
+                   summary=str(d.get("summary", ""))[:400], source="agent",
+                   allow_intraday=d.get("allow_intraday") is not False,
+                   allow_swing=d.get("allow_swing") is not False)
     for v in d.get("symbols") or []:
         # Only symbols we actually asked about; invented tickers are ignored.
         if isinstance(v, dict) and v.get("ticker") in symbols:

@@ -146,6 +146,12 @@ class DayPlan:
     symbols: dict = field(default_factory=dict)   # symbol -> SymbolPlan
     summary: str = "Default plan (agent not used)."
     source: str = "default"               # "default" or "agent": who wrote this plan
+    # Whole-session switches: False = no NEW entries for that strategy today, on any
+    # symbol (open positions are still managed). They default to True, so a plan that
+    # failed or did not mention them trades by the normal rules. config.yaml's
+    # intraday.enabled / swing.enabled still win: the plan can only switch a strategy off.
+    allow_intraday: bool = True
+    allow_swing: bool = True
 
     def for_symbol(self, symbol: str) -> SymbolPlan:
         """Permissions for one symbol; unmentioned symbols get the permissive default."""
@@ -156,7 +162,23 @@ class DayPlan:
         return {
             "regime": self.regime,
             "risk_multiplier": self.risk_multiplier,
+            "allow_intraday": self.allow_intraday,
+            "allow_swing": self.allow_swing,
             "summary": self.summary,
             "source": self.source,
             "symbols": {k: asdict(v) for k, v in self.symbols.items()},
         }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "DayPlan":
+        """Rebuild a plan saved by `to_dict` (the runner reuses the morning plan after a
+        mid-session restart). Missing fields get the permissive defaults, so plans saved
+        before a field existed still load."""
+        return cls(regime=d.get("regime", "neutral"),
+                   risk_multiplier=min(max(float(d.get("risk_multiplier", 1.0)), 0.0), 1.0),
+                   symbols={k: SymbolPlan(bool(v.get("allow_intraday", True)),
+                                          bool(v.get("allow_swing", True)), str(v.get("note", "")))
+                            for k, v in (d.get("symbols") or {}).items()},
+                   summary=str(d.get("summary", "")), source=d.get("source", "default"),
+                   allow_intraday=d.get("allow_intraday") is not False,
+                   allow_swing=d.get("allow_swing") is not False)

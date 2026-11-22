@@ -175,7 +175,10 @@ account, so with `run` holding it, doctor's stream check fails.
 
 `run` is meant to stay up (systemd, Docker, a small VPS). It sleeps until 25 minutes
 before each open. If it restarts mid-session it rebuilds VWAP and the opening range
-from today's bars and restores positions, cash and the day's counters from SQLite.
+from today's bars and restores positions, cash and the day's counters from SQLite. It
+also keeps that morning's watchlist and plan (no new scan, no new agent call), and a
+swing trigger already reached earlier in the day counts as missed rather than being
+bought late.
 
 `python -m openbell replay --start 2026-09-01 --end 2026-10-30` runs the same engine
 over real historical minute bars. Do this before trusting any setting. A replay uses the

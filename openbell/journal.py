@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS equity (ts TEXT PRIMARY KEY, equity REAL, cash REAL, benchmark REAL);
 CREATE TABLE IF NOT EXISTS days (
     day TEXT PRIMARY KEY, start_equity REAL, end_equity REAL, pnl REAL, trades INTEGER,
-    benchmark_close REAL, plan TEXT, review TEXT);
+    benchmark_close REAL, plan TEXT, review TEXT, watchlist TEXT);
 CREATE TABLE IF NOT EXISTS universe (symbol TEXT PRIMARY KEY, price REAL, dollar_volume REAL, updated TEXT);
 CREATE TABLE IF NOT EXISTS scan (
     day TEXT, symbol TEXT, rank INTEGER, kind TEXT, score REAL, metrics TEXT, headlines TEXT,
@@ -66,6 +66,11 @@ class Journal:
         # Rows behave like dicts (row["symbol"]) instead of bare tuples.
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        # Columns added after the first release. CREATE TABLE IF NOT EXISTS leaves an
+        # existing table as it is, so older databases get them here.
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(days)")}
+        if "watchlist" not in cols:
+            self.db.execute("ALTER TABLE days ADD COLUMN watchlist TEXT")
         self.db.commit()
 
     # --- account / positions (state that must survive a restart) ---
@@ -139,6 +144,15 @@ class Journal:
                 v = json.dumps(v)
             self.db.execute(f"UPDATE days SET {k}=? WHERE day=?", (v, day))
         self.db.commit()
+
+    def day_setup(self, day: str) -> Optional[tuple]:
+        """(watchlist, plan dict) saved for `day` by the morning prepare, or None if
+        either is missing. A mid-session restart reuses them instead of scanning and
+        asking the agent again, so the day keeps one watchlist and one plan."""
+        r = self.rows("SELECT watchlist, plan FROM days WHERE day=?", (day,))
+        if not r or not r[0]["watchlist"] or not r[0]["plan"]:
+            return None
+        return json.loads(r[0]["watchlist"]), json.loads(r[0]["plan"])
 
     # --- scanner ---
     def save_universe(self, rows: list, updated: str) -> None:

@@ -339,6 +339,36 @@ def test_live_premarket_scan_end_to_end(tmp_path, monkeypatch):
     assert r.data.asset_calls == 1
 
 
+def test_restart_during_the_session_reuses_the_morning_watchlist_and_plan(tmp_path, monkeypatch):
+    sess = MarketCalendar().current_or_next(datetime(2026, 11, 10, 5, tzinfo=UTC))
+    r = make_runner(tmp_path, monkeypatch, market(sess))
+
+    class MorningAgent(StubAgent):
+        def make_plan(self, *a):
+            return DayPlan(regime="risk_off", allow_swing=False, source="agent", summary="morning")
+
+    r.agent = MorningAgent(reject={"HOTF"})
+    monkeypatch.setattr("openbell.runner.utcnow", lambda: sess.open - timedelta(minutes=30))
+    asyncio.run(r.prepare(sess))
+    morning = list(r.engine.symbols)
+
+    # Restart an hour into the session with an agent that would answer differently.
+    class LaterAgent(StubAgent):
+        def make_plan(self, *a):
+            raise AssertionError("the agent must not be asked again")
+
+    r2 = make_runner(tmp_path, monkeypatch, market(sess))
+    r2.agent = LaterAgent(reject={"HOTE"})
+    monkeypatch.setattr("openbell.runner.utcnow", lambda: sess.open + timedelta(hours=1))
+    asyncio.run(r2.prepare(sess))
+    assert r2.agent.seen is None                                   # no new selection either
+    assert r2.engine.symbols == morning
+    assert r2.engine.plan.summary == "morning" and r2.engine.plan.allow_swing is False
+    assert [x["symbol"] for x in r2.journal.scan_rows() if x["decision"] == "reject"] == ["HOTF"]
+    assert "reusing this morning's watchlist" in r2.journal.rows(
+        "SELECT message FROM events WHERE kind='INFO' ORDER BY id")[0]["message"]
+
+
 def test_live_scan_survives_missing_agent_news_and_scanner_failure(tmp_path, monkeypatch):
     sess = MarketCalendar().current_or_next(datetime(2026, 11, 10, 5, tzinfo=UTC))
     monkeypatch.setattr("openbell.runner.utcnow", lambda: sess.open - timedelta(minutes=30))

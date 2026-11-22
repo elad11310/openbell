@@ -27,7 +27,7 @@ WHY:  * Determinism: because the engine only reacts to events, the exact same co
         (replay.py). A test can feed it a handful of bars and check the outcome exactly.
       * Safety: the LLM never calls into this class. Its only influence is the DayPlan,
         which can lower the risk multiplier (clamped to [0, 1]) or forbid a strategy on a
-        symbol. It can never raise size or bypass a limit.
+        symbol or for the whole session. It can never raise size or bypass a limit.
       * Speed: a stop must act on the very next tick, so the decisions here are cheap
         arithmetic, not model calls.
 
@@ -212,6 +212,7 @@ class Engine:
         self.last[t.symbol] = t.price
         if self.warmup:
             # Rebuilding state after a restart: update prices only, place no orders.
+            self._mark_missed_trigger(t)
             return
         p = self.positions.get(t.symbol)
         if p:
@@ -280,6 +281,9 @@ class Engine:
         c = self.ctx.get(b.symbol)
         vwap = st.vwap
         # Each `return self._reject(...)` logs a SKIP event saying why, then stops.
+        if not self.plan.allow_intraday:
+            # The agent switched intraday off for the whole session.
+            return self._reject(end, b.symbol, "ORB", "intraday off in today's plan")
         if end > s.close - timedelta(minutes=ic.no_entry_minutes_before_close):
             return self._reject(end, b.symbol, "ORB", "past entry cutoff")
         if vwap is None or b.c <= vwap:
@@ -345,6 +349,9 @@ class Engine:
         # Skip the first minutes: opening prints are noisy and can briefly spike through.
         if t.ts < self.session.open + timedelta(minutes=sw.wait_minutes_after_open):
             return
+        if not self.plan.allow_swing:
+            # The agent switched swing off for the whole session (one SKIP per symbol).
+            return self._reject(t.ts, t.symbol, "SWING", "swing off in today's plan")
         if not self.plan.for_symbol(t.symbol).allow_swing:
             # Marked as attempted without a SKIP event, so the log is not flooded on every tick.
             self._attempted.add((t.symbol, "SWING"))
@@ -361,6 +368,18 @@ class Engine:
             return self._reject(t.ts, t.symbol, "SWING", "gapped too far past trigger")
         stop = round(t.price - sw.stop_atr * c.atr, 2)
         self._enter(Signal(t.symbol, "SWING", t.price, stop, None, c.swing_reason), t.ts)
+
+    def _mark_missed_trigger(self, t: Tick) -> None:
+        """During the warm-up after a mid-session start: if today's bars already reached a
+        symbol's swing trigger (after the opening wait), that entry was missed while the
+        app was down. Buying it now, at a later and usually higher price, would be chasing,
+        so the symbol's swing attempt for today is used up (one SKIP event)."""
+        c, s = self.ctx.get(t.symbol), self.session
+        if (s is None or c is None or c.swing_trigger is None or t.symbol not in self.state
+                or t.symbol in self.positions or t.price < c.swing_trigger
+                or t.ts < s.open + timedelta(minutes=self.cfg.swing.wait_minutes_after_open)):
+            return
+        self._reject(t.ts, t.symbol, "SWING", "trigger reached before a mid-session start")
 
     # ------------------------------------------------------------ orders
     def _reject(self, ts: datetime, symbol: str, strategy: str, why: str) -> None:
@@ -475,10 +494,10 @@ class Engine:
             return False
         ic, sw, allow = self.cfg.intraday, self.cfg.swing, self.plan.for_symbol(symbol)
         now = self.now or s.open
-        orb = (ic.enabled and allow.allow_intraday and not st.orb_taken
+        orb = (ic.enabled and self.plan.allow_intraday and allow.allow_intraday and not st.orb_taken
                and now < s.close - timedelta(minutes=ic.no_entry_minutes_before_close))
         c = self.ctx.get(symbol)
-        swing = (sw.enabled and allow.allow_swing and c is not None and c.swing_trigger is not None
+        swing = (sw.enabled and self.plan.allow_swing and allow.allow_swing and c is not None and c.swing_trigger is not None
                  and (symbol, "SWING") not in self._attempted
                  and self._swing_count() < self.cfg.risk.max_swing_positions)
         return bool(orb or swing)

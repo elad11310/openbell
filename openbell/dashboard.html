@@ -265,7 +265,9 @@ function render(s) {
   ], scan, "No scan has run yet.");
 
   const p = s.plan || {};
-  $("plan").innerHTML = `<p><b>${esc((p.regime || "").replace("_", " "))}</b> · risk ×${(p.risk_multiplier ?? 1).toFixed(2)} · source: ${esc(p.source)}</p><p>${esc(p.summary)}</p>`;
+  // Whole-session switches from the plan; only shown when one is off.
+  const off = [p.allow_intraday === false ? "intraday off" : "", p.allow_swing === false ? "swing off" : ""].filter(Boolean);
+  $("plan").innerHTML = `<p><b>${esc((p.regime || "").replace("_", " "))}</b> · risk ×${(p.risk_multiplier ?? 1).toFixed(2)}${off.length ? " · <b>" + off.join(" · ") + "</b>" : ""} · source: ${esc(p.source)}</p><p>${esc(p.summary)}</p>`;
 
   table($("stats"), [
     {h: "Strategy", f: r => esc(r[0])}, {h: "Trades", cls: "num", f: r => r[1].trades},
