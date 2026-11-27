@@ -27,6 +27,7 @@ WHY:  Live data is limited (the free websocket takes 30 symbols; the rest of the
 """
 from __future__ import annotations
 
+import bisect
 import logging
 import re
 from dataclasses import dataclass, field
@@ -93,6 +94,20 @@ def rank_universe(daily: dict, cfg: Config) -> list:
             rows.append((sym, bars[-1].c, dv))
     rows.sort(key=lambda r: -r[2])        # most dollar volume first
     return rows[:sc.universe_size]
+
+
+def universe_rows_by_day(daily: dict, days: list, cfg: Config) -> dict:
+    """day -> `rank_universe` rows as the build would have produced them before that day's
+    open: only the daily bars of the 45 calendar days before it, like the live build.
+    Replays use this to rebuild the universe every week from data of that time instead of
+    today's (survivorship bias). Bars must be oldest first."""
+    dates = {sym: [b.ts.date() for b in bars] for sym, bars in daily.items()}
+    out = {}
+    for day in days:
+        lo = day - timedelta(days=45)
+        out[day] = rank_universe({sym: bars[bisect.bisect_left(dates[sym], lo):bisect.bisect_left(dates[sym], day)]
+                                  for sym, bars in daily.items()}, cfg)
+    return out
 
 
 async def ensure_universe(data, journal: Journal, cfg: Config, now: datetime) -> list:

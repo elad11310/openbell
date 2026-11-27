@@ -182,8 +182,14 @@ bought late.
 
 `python -m openbell replay --start 2026-09-01 --end 2026-10-30` runs the same engine
 over real historical minute bars. Do this before trusting any setting. A replay uses the
-numeric scan only: past headlines and agent decisions are not reproduced, and the universe
-is today's most liquid stocks, which flatters the result (survivorship bias).
+numeric scan only: past headlines and agent decisions are not reproduced. The universe is
+rebuilt every week from the 45 days before it, as the live build would have done then,
+not from today's most liquid stocks. Alpaca lists only stocks still active today, though,
+so names delisted since then are missing, which still flatters the result a little.
+
+Downloaded bars are kept in `bars_cache.db`, so a second replay over the same days
+downloads nothing (`--cache ""` turns this off). Cached prices are split-adjusted as of
+the day they were downloaded; delete the file to start fresh.
 
 ## What has and has not been verified
 

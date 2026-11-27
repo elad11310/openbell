@@ -180,8 +180,39 @@ def _day_ts(session: Session) -> datetime:
     return datetime(session.day.year, session.day.month, session.day.day, 12, tzinfo=timezone.utc)
 
 
-def pick_watchlist(cfg: Config, engine: Engine, daily: dict, session: Session) -> list:
-    """Numeric scan only (no news, no agent): what a replay or simulation can reproduce."""
+async def weekly_universes(data, cfg: Config, sessions: list, start: datetime,
+                           progress: Callable = None) -> dict:
+    """session day -> the universe a live run would have had that week.
+
+    For the first session of each calendar week, every eligible stock is ranked by its
+    dollar volume over the 45 days before it (`scanner.universe_rows_by_day`), as the
+    weekly live build does. Daily bars are read 200 symbols at a time and dropped after
+    ranking, so the whole market is never held in memory. Alpaca lists only stocks that
+    are still active today, so names delisted since then are still missing."""
+    from . import scanner
+    firsts: dict = {}
+    for s in sessions:
+        firsts.setdefault(s.day.isocalendar()[:2], s.day)     # (ISO year, week) -> first session
+    days = sorted(set(firsts.values()))
+    names = scanner.eligible_assets(await data.assets())
+    rows: dict = {d: [] for d in days}
+    for i in range(0, len(names), 200):
+        chunk = await data.bars(names[i:i + 200], "1Day", start, sessions[-1].close, feed="sip")
+        for d, r in scanner.universe_rows_by_day(chunk, days, cfg).items():
+            rows[d] += r
+        if progress:
+            progress(min(i + 200, len(names)), len(names))
+    week = {d: [r[0] for r in sorted(rows[d], key=lambda r: -r[2])[:cfg.scanner.universe_size]]
+            for d in days}
+    return {s.day: week[firsts[s.day.isocalendar()[:2]]] for s in sessions}
+
+
+def pick_watchlist(cfg: Config, engine: Engine, daily: dict, session: Session,
+                   universe: list = None) -> list:
+    """Numeric scan only (no news, no agent): what a replay or simulation can reproduce.
+
+    `universe`: the names the scan may pick from on this day (a replay passes that week's
+    point-in-time universe); None scans every name in `daily`."""
     from . import scanner               # imported here, where it is used, not at module load
     held = list(engine.positions)
     if not cfg.scanner.enabled:
@@ -189,7 +220,10 @@ def pick_watchlist(cfg: Config, engine: Engine, daily: dict, session: Session) -
     # Same look-ahead guard as contexts_for: the scan sees only bars before today.
     past = {s: [b for b in bars if b.ts.date() < session.day] for s, bars in daily.items()}
     engine.j.update_scan_outcomes(past)
-    cands = scanner.scan(cfg, past, past.get(cfg.benchmark, []))
+    pool = past
+    if universe is not None:
+        pool = {s: past[s] for s in dict.fromkeys(list(universe) + [cfg.benchmark]) if s in past}
+    cands = scanner.scan(cfg, pool, past.get(cfg.benchmark, []))
     picks = scanner.apply_decisions(cands, None, max(cfg.scanner.max_watchlist - len(held), 0), set(held))
     engine.j.save_scan(session.day.isoformat(), cands, "rank")
     return held + picks

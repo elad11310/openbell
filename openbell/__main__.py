@@ -89,46 +89,54 @@ def cmd_sim(args) -> int:
 def cmd_replay(args) -> int:
     """Run the engine over real historical minute bars from Alpaca."""
     from .alpaca import AlpacaData
+    from .bar_cache import BarCache
     from .engine import Engine
     from .journal import Journal
     from .market_calendar import MarketCalendar
     from .models import DayPlan
-    from . import scanner
-    from .replay import contexts_for, pick_watchlist, replay_session
+    from .replay import contexts_for, pick_watchlist, replay_session, weekly_universes
     cfg = load_config(args.config)
     cfg.db_path = args.db
     if os.path.exists(args.db):
         os.remove(args.db)
     data = AlpacaData(cfg.alpaca_key, cfg.alpaca_secret, cfg.feed.feed)
+    # Bars already downloaded by an earlier replay are read from disk (--cache "" turns it off).
+    src = BarCache(data, args.cache) if args.cache else data
     sessions = MarketCalendar().sessions_between(args.start, args.end)
     journal = Journal(args.db)
     engine = Engine(cfg, journal)
 
     async def go() -> None:
-        # The scan here is numeric only: past headlines and agent decisions are not replayed,
-        # and the universe is today's most liquid stocks (survivorship bias).
+        # The scan here is numeric only: past headlines and agent decisions are not replayed.
+        # 420 days before the first session gives the indicators their warm-up.
+        start = sessions[0].open - timedelta(days=420)
+        weekly: dict = {}
         names = list(cfg.symbols)
         if cfg.scanner.enabled:
-            names = await scanner.ensure_universe(data, journal, cfg, datetime.now(timezone.utc))
+            # The universe of each week is ranked from data of that time, not today's.
+            weekly = await weekly_universes(src, cfg, sessions, start,
+                                            lambda n, total: print(f"universe: ranked {n} of {total} stocks"))
+            names = list(dict.fromkeys(s for u in weekly.values() for s in u))
+            print(f"universe: {len(names)} different stocks across {len(set(map(tuple, weekly.values())))} weeks")
         names = list(dict.fromkeys(names + [cfg.benchmark]))
-        # Download all daily history once, up front (420 days before the first session
-        # gives the indicators their warm-up), in chunks of 200 symbols per request.
+        # Daily history of every name that was ever in the universe, in chunks of 200.
         daily: dict = {}
         for i in range(0, len(names), 200):
-            daily.update(await data.bars(names[i:i + 200], "1Day", sessions[0].open - timedelta(days=420),
-                                         sessions[-1].close, feed="sip"))
+            daily.update(await src.bars(names[i:i + 200], "1Day", start, sessions[-1].close, feed="sip"))
         # Then, session by session: pick the watchlist from data before that day, fetch
         # only that day's minute bars for the watched names, replay them through the engine.
         for s in sessions:
-            watch = pick_watchlist(cfg, engine, daily, s)
+            watch = pick_watchlist(cfg, engine, daily, s, weekly.get(s.day) if weekly else None)
             live = list(dict.fromkeys(watch + [cfg.benchmark]))
-            minute = await data.bars(live, "1Min", s.open, s.close, feed="sip")
+            minute = await src.bars(live, "1Min", s.open, s.close, feed="sip")
             # Flatten {symbol: [bars]} into one list; replay_session sorts it by time.
             replay_session(engine, s, contexts_for(cfg, {x: daily.get(x, []) for x in live}, s),
                            DayPlan(), [b for v in minute.values() for b in v], watch)
             print(f"{s.day}  equity {engine.equity():,.2f}  watching {len(watch)}")
 
     asyncio.run(go())
+    if isinstance(src, BarCache):
+        print(f"bar cache: {src.hits} symbol requests read from disk, {src.fetched} downloaded")
     print(json.dumps(journal.stats(), indent=2))
     return 0
 
@@ -159,6 +167,8 @@ def main() -> int:
     r.add_argument("--start", required=True)            # e.g. 2026-09-01
     r.add_argument("--end", required=True)
     r.add_argument("--db", default="replay.db")
+    r.add_argument("--cache", default="bars_cache.db",
+                   help='downloaded bars are kept here for later replays ("" = no cache)')
     r.set_defaults(fn=cmd_replay)
     args = ap.parse_args()
     return args.fn(args)                                # dispatch to the chosen cmd_* function
