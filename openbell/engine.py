@@ -176,10 +176,16 @@ class Engine:
                 # the stop trail_atr ATRs below it. max(p.stop, ...) means the stop only
                 # ever moves up, never down.
                 p.high_close = max(p.high_close, c.prev_close)
-                p.stop = round(max(p.stop, p.high_close - sw.trail_atr * c.atr), 2)
+                if sw.entry != "meanrev":       # mean reversion keeps its disaster stop
+                    p.stop = round(max(p.stop, p.high_close - sw.trail_atr * c.atr), 2)
                 # Exit rules checked on yesterday's close; exit_flag makes on_tick sell at
                 # the first trade of the session.
-                if c.prev_close < c.ema_slow:
+                if sw.entry == "meanrev":
+                    if c.exit_sma is not None and c.prev_close > c.exit_sma:
+                        p.exit_flag = f"close above SMA{sw.exit_sma}"
+                    elif (session.day - p.entry_ts.date()).days >= sw.max_hold_days:
+                        p.exit_flag = "max holding period"
+                elif c.prev_close < c.ema_slow:
                     p.exit_flag = f"close below EMA{sw.ema_slow}"
                 elif (session.day - p.entry_ts.date()).days >= sw.max_hold_days:
                     p.exit_flag = "max holding period"
@@ -378,7 +384,7 @@ class Engine:
                                 f"earnings in {c.earnings_in_days} session(s)")
         # If the stock opened far above the trigger, buying now means a worse price and a
         # wider real risk than the setup assumed, so skip it.
-        if t.price > c.swing_trigger + sw.max_chase_atr * c.atr:
+        if sw.entry != "meanrev" and t.price > c.swing_trigger + sw.max_chase_atr * c.atr:
             return self._reject(t.ts, t.symbol, "SWING", "gapped too far past trigger")
         stop = round(t.price - sw.stop_atr * c.atr, 2)
         self._enter(Signal(t.symbol, "SWING", t.price, stop, None, c.swing_reason), t.ts)
@@ -418,7 +424,10 @@ class Engine:
         if not c or c.atr <= 0:
             return self._reject(t.ts, t.symbol, "ORB", "no daily ATR")
         entry = trigger if prev is not None and prev < trigger else t.price
-        stop = entry - ic.in_play_stop_atr * c.atr
+        if ic.in_play_stop == "range":
+            stop = st.or_low - 0.01
+        else:
+            stop = entry - ic.in_play_stop_atr * c.atr
         risk = entry - stop
         if risk / entry < 0.001:
             return self._reject(t.ts, t.symbol, "ORB", "stop too tight")

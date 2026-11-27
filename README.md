@@ -164,9 +164,9 @@ the rules above:
 
 | Setting | Default | Alternative |
 |---|---|---|
-| `intraday.exit` | `target` (sell at 2R) | `trail`: no target. Once the high since entry is `trail_start_r` above the entry, the stop follows `trail_r` below that high (checked each minute bar) |
-| `swing.entry` | `pullback` | `breakout`: uptrend closing within `breakout_near_atr` ATR of its `breakout_days` high; buy-stop one cent above that high |
-| `intraday.mode` | `classic` | `in_play` (replay only): stocks-in-play ORB, after Zarattini, Barbon & Aziz (2024). Each day the `in_play_top` universe names with the highest opening volume against their last `in_play_lookback` sessions may trade ORB; no other name may. Buy-stop one cent above the opening-range high if the range closed above its open; stop `in_play_stop_atr` ATR below the entry. Use with `opening_range_minutes: 5` and `exit: close` (no target, flat at the close) |
+| `intraday.exit` | `target` (sell at 2R) | `trail`: no target. Once the high since entry is `trail_start_r` above the entry, the stop follows `trail_r` below that high (checked each minute bar). `close`: no target, held until the stop or the end-of-day flatten |
+| `swing.entry` | `pullback` | `breakout`: uptrend closing within `breakout_near_atr` ATR of its `breakout_days` high; buy-stop one cent above that high. `meanrev`: RSI(2) mean reversion after Connors: yesterday closed above its `trend_sma`-day average with RSI(`rsi_period`) under `rsi_entry`; buy at market after the opening wait, sell at the next open after a close above the `exit_sma`-day average or at `max_hold_days`; `stop_atr` is a disaster stop with no trail and no EMA exit |
+| `intraday.mode` | `classic` | `in_play` (replay only): stocks-in-play ORB, after Zarattini, Barbon & Aziz (2024). Each day the `in_play_top` universe names with the highest opening volume against their last `in_play_lookback` sessions may trade ORB; no other name may. Buy-stop one cent above the opening-range high if the range closed above its open; stop `in_play_stop_atr` ATR below the entry (`in_play_stop: atr`) or one cent under the range low (`range`). Use with `opening_range_minutes: 5` and `exit: close` (no target, flat at the close) |
 
 ## Setup
 

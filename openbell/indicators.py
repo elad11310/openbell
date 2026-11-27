@@ -121,13 +121,32 @@ def atr(bars: Sequence[Bar], period: int) -> float:
     return a
 
 
+def rsi(values: Sequence[float], period: int) -> float:
+    """Wilder RSI of the latest value: 100 - 100 / (1 + avg gain / avg loss).
+
+    The average gain and loss start as simple averages over the first `period` changes,
+    then are smoothed like the ATR: avg = (avg * (period - 1) + today) / period. RSI(2)
+    reacts to two or three days, so a reading under 10 means a sharp short dip.
+    No losses at all gives 100."""
+    if len(values) < period + 1:
+        raise ValueError("not enough values for RSI")
+    ch = [b - a for a, b in zip(values, values[1:])]
+    gain = sum(max(c, 0.0) for c in ch[:period]) / period
+    loss = sum(max(-c, 0.0) for c in ch[:period]) / period
+    for c in ch[period:]:
+        gain = (gain * (period - 1) + max(c, 0.0)) / period
+        loss = (loss * (period - 1) + max(-c, 0.0)) / period
+    return 100.0 if loss == 0 else 100.0 - 100.0 / (1.0 + gain / loss)
+
+
 def build_daily_context(symbol: str, bars: Sequence[Bar], cfg: SwingCfg) -> Optional[DailyContext]:
     """Facts from completed daily bars (last bar = previous session). None if too short."""
     # Enough history for the slowest indicator (EMA50), ATR (period + 1 bars) and the
     # 20-day return (21 closes), plus one spare. Too-short histories (new listings,
     # data gaps) are skipped rather than producing unreliable numbers.
     need = max(cfg.ema_slow, cfg.atr_period + 1, 21,
-               cfg.breakout_days if cfg.entry == "breakout" else 0) + 1
+               cfg.breakout_days if cfg.entry == "breakout" else 0,
+               cfg.trend_sma if cfg.entry == "meanrev" else 0) + 1
     if len(bars) < need:
         return None
     closes = [b.c for b in bars]
@@ -156,6 +175,18 @@ def build_daily_context(symbol: str, bars: Sequence[Bar], cfg: SwingCfg) -> Opti
     #   held        - yesterday still closed above the 50-day EMA, so the dip did not
     #                 break the trend.
     uptrend = last.c > es and ef > es
+    if cfg.entry == "meanrev":
+        # RSI(2) mean reversion: a long-term uptrend (close above the trend_sma-day simple
+        # average) with a sharp two- or three-day dip (RSI under rsi_entry). Buy at market
+        # (trigger 0); the trade ends once a close is back above the exit_sma-day average.
+        trend = sum(closes[-cfg.trend_sma:]) / cfg.trend_sma
+        ctx.exit_sma = sum(closes[-cfg.exit_sma:]) / cfg.exit_sma
+        r = rsi(closes, cfg.rsi_period)
+        if last.c > trend and r < cfg.rsi_entry and a > 0:
+            ctx.swing_trigger = 0.0
+            ctx.swing_reason = (f"close {last.c:.2f} > SMA{cfg.trend_sma} {trend:.2f}, "
+                                f"RSI({cfg.rsi_period}) {r:.1f} < {cfg.rsi_entry:g}; buy at market")
+        return ctx
     if cfg.entry == "breakout":
         # Breakout setup: in an uptrend, yesterday closed within breakout_near_atr ATRs of
         # the highest high of the last breakout_days sessions; buy if today trades above

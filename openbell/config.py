@@ -65,12 +65,14 @@ class IntradayCfg:
     # Barbon & Aziz, 2024), replay only for now: only the in_play_top names with the
     # highest opening volume vs their last in_play_lookback sessions (at least
     # in_play_min_rvol x) may trade. Buy-stop one cent above the opening-range high if the
-    # range closed above its open; stop in_play_stop_atr x ATR below the entry; no VWAP
+    # range closed above its open; stop in_play_stop_atr x ATR below the entry
+    # (in_play_stop: atr) or one cent under the opening-range low (range); no VWAP
     # or breakout-volume filter. Meant for opening_range_minutes: 5 and exit: close.
     mode: str = "classic"
     in_play_top: int = 20
     in_play_min_rvol: float = 1.0
     in_play_lookback: int = 14
+    in_play_stop: str = "atr"
     in_play_stop_atr: float = 0.1
     max_stop_atr: float = 0.5            # stop no further than this x daily ATR
     no_entry_minutes_before_close: int = 60
@@ -92,9 +94,18 @@ class SwingCfg:
     # entry: "pullback" (dip to the fast EMA in an uptrend, buy-stop above yesterday's
     # high) or "breakout" (uptrend closing within breakout_near_atr of its
     # breakout_days high, buy-stop above that high). Stops and exits are the same.
+    # "meanrev": RSI(2) mean reversion (after Connors): yesterday closed above its
+    # trend_sma-day average with RSI(rsi_period) below rsi_entry; buy at market after the
+    # opening wait (no trigger to chase), sell at the next open once a close is above the
+    # exit_sma-day average, or at max_hold_days. stop_atr is a disaster stop, no trail,
+    # and the EMA exit does not apply.
     entry: str = "pullback"
     breakout_days: int = 50
     breakout_near_atr: float = 1.0
+    rsi_period: int = 2
+    rsi_entry: float = 10.0
+    trend_sma: int = 200
+    exit_sma: int = 5
     wait_minutes_after_open: int = 5     # let the opening auction noise settle first
 
 
@@ -206,8 +217,10 @@ class Config:
             raise ValueError("config: intraday.exit must be 'target', 'trail' or 'close'")
         if self.intraday.mode not in ("classic", "in_play"):
             raise ValueError("config: intraday.mode must be 'classic' or 'in_play'")
-        if self.swing.entry not in ("pullback", "breakout"):
-            raise ValueError("config: swing.entry must be 'pullback' or 'breakout'")
+        if self.intraday.in_play_stop not in ("atr", "range"):
+            raise ValueError("config: intraday.in_play_stop must be 'atr' or 'range'")
+        if self.swing.entry not in ("pullback", "breakout", "meanrev"):
+            raise ValueError("config: swing.entry must be 'pullback', 'breakout' or 'meanrev'")
         # Above 2% per trade, a few losses in a row would do serious damage.
         if not 0 < self.risk.risk_per_trade_pct <= 2:
             raise ValueError("config: risk_per_trade_pct must be in (0, 2]")

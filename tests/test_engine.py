@@ -22,7 +22,7 @@ from openbell.agent import parse_plan
 from openbell.alpaca import parse_ts
 from openbell.config import Config
 from openbell.engine import Engine
-from openbell.indicators import atr, ema, build_daily_context
+from openbell.indicators import atr, ema, rsi, build_daily_context
 from openbell.journal import Journal
 from openbell.market_calendar import MarketCalendar
 from openbell.models import Bar, Tick, Session, DailyContext, DayPlan, SymbolPlan
@@ -190,6 +190,18 @@ def test_in_play_orb_buy_stop_above_a_bullish_five_minute_range(tmp_path):
     assert j.trades()[0]["exit_reason"] == "end-of-day flatten"
 
 
+def test_in_play_orb_range_stop_sits_under_the_opening_range_low(tmp_path):
+    cfg, j, e = make(tmp_path, max_position_pct=100)
+    ic = cfg.intraday
+    ic.mode, ic.opening_range_minutes, ic.exit, ic.in_play_stop = "in_play", 5, "close", "range"
+    e.start_day(SESS, {"AAA": ctx("AAA")}, DayPlan(), ["AAA"])
+    for i in range(5):
+        e.on_bar(bar(i, 100, 101, 99.5, 100.5))
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=5), 100.8))
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=6), 101.4))
+    assert (e.positions["AAA"].entry_px, e.positions["AAA"].stop) == (101.01, 99.49)
+
+
 def test_stocks_in_play_ranks_opening_volume_against_its_own_past():
     hist = {"A": [100] * 14, "B": [100] * 14, "C": [100] * 14, "NEW": [0] * 12 + [50, 50]}
     today = {"A": 300, "B": 150, "C": 90, "NEW": 5000}
@@ -210,6 +222,53 @@ def test_swing_breakout_setup_needs_an_uptrend_near_the_high():
     assert build_daily_context("A", off, cfg).swing_trigger is None
     down = [Bar("A", OPEN + timedelta(days=i), 200 - i, 201 - i, 199 - i, 199.5 - i, 1) for i in range(80)]
     assert build_daily_context("A", down, cfg).swing_trigger is None
+
+
+def test_rsi_two_reads_a_sharp_dip_low_and_a_rally_high():
+    assert rsi([1, 2, 3, 4], 2) == 100.0              # no losses at all
+    # changes +1, +1 seed gain 1 / loss 0; then -2: gain 0.5, loss 1 -> 100 - 100/1.5
+    assert rsi([10, 11, 12, 10], 2) == pytest.approx(100 - 100 / 1.5)
+
+
+def test_swing_meanrev_setup_needs_a_dip_above_the_200_day_average():
+    cfg = Config().swing
+    cfg.entry = "meanrev"
+    up = [Bar("A", OPEN + timedelta(days=i), 100 + i, 101 + i, 99 + i, 100 + i, 1) for i in range(220)]
+    assert build_daily_context("A", up, cfg).swing_trigger is None          # RSI 100: no dip
+    dip = up + [Bar("A", OPEN + timedelta(days=220 + i), 0, 0, 0, c, 1)
+                for i, c in enumerate((316, 312))]                        # two down closes
+    c = build_daily_context("A", [Bar(b.symbol, b.ts, b.c, b.c + 1, b.c - 1, b.c, 1) for b in dip], cfg)
+    assert c.swing_trigger == 0.0 and "RSI(2)" in c.swing_reason
+    assert c.exit_sma == pytest.approx(sum((317, 318, 319, 316, 312)) / 5)
+    assert build_daily_context("A", up[:150], cfg) is None                 # too short for SMA200
+    down = [Bar("A", OPEN + timedelta(days=i), 0, 0, 0, 400 - i, 1) for i in range(220)]
+    down = [Bar(b.symbol, b.ts, b.c, b.c + 1, b.c - 1, b.c, 1) for b in down]
+    assert build_daily_context("A", down, cfg).swing_trigger is None       # below its SMA200
+
+
+def test_swing_meanrev_buys_at_market_and_sells_after_a_close_above_sma5(tmp_path):
+    cfg, j, e = make(tmp_path)
+    cfg.swing.entry, cfg.swing.max_hold_days = "meanrev", 10
+    c = ctx(trigger=0.0)
+    e.start_day(SESS, {"AAA": c}, DayPlan())
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=2), 95.0))      # opening wait still applies
+    assert not e.positions
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=6), 95.0))      # far below "trigger": no chase rule
+    p = e.positions["AAA"]
+    assert (p.entry_px, p.stop, p.target) == (95.0, 91.0, None)    # 2 x ATR disaster stop
+    e.on_clock(SESS.close)
+    e.end_day()
+    day = lambda k: Session(SESS.day + timedelta(days=k), OPEN + timedelta(days=k), SESS.close + timedelta(days=k))
+    still = ctx(close=110.0)
+    still.exit_sma, still.ema_slow = 111.0, 120.0                  # under SMA5; EMA exit ignored
+    e.start_day(day(1), {"AAA": still}, DayPlan())
+    assert e.positions["AAA"].stop == 91.0 and not e.positions["AAA"].exit_flag   # no trail
+    e.end_day()
+    done = ctx(close=112.0)
+    done.exit_sma = 111.0
+    e.start_day(day(2), {"AAA": done}, DayPlan())
+    e.on_tick(Tick("AAA", day(2).open + timedelta(seconds=5), 112.5))
+    assert not e.positions and j.trades()[0]["exit_reason"] == "close above SMA5"
 
 
 # Two cases: (volume 1000 = only 1x average) -> rejected with a "volume" SKIP;

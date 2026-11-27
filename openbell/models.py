@@ -120,7 +120,8 @@ class DailyContext:
     ret_5d: float         # % return over the last 5 sessions
     ret_20d: float        # % return over the last 20 sessions
     dist_from_high_pct: float     # % below the highest close in the lookback
-    swing_trigger: Optional[float] = None   # buy-stop level if a setup exists
+    swing_trigger: Optional[float] = None   # buy-stop level if a setup exists (0 = at market)
+    exit_sma: Optional[float] = None        # swing.entry meanrev: close above it ends the trade
     swing_reason: str = ""
     earnings_in_days: Optional[int] = None  # trading sessions until the next report, if known
 
