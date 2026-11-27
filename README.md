@@ -166,6 +166,7 @@ the rules above:
 |---|---|---|
 | `intraday.exit` | `target` (sell at 2R) | `trail`: no target. Once the high since entry is `trail_start_r` above the entry, the stop follows `trail_r` below that high (checked each minute bar) |
 | `swing.entry` | `pullback` | `breakout`: uptrend closing within `breakout_near_atr` ATR of its `breakout_days` high; buy-stop one cent above that high |
+| `intraday.mode` | `classic` | `in_play` (replay only): stocks-in-play ORB, after Zarattini, Barbon & Aziz (2024). Each day the `in_play_top` universe names with the highest opening volume against their last `in_play_lookback` sessions may trade ORB; no other name may. Buy-stop one cent above the opening-range high if the range closed above its open; stop `in_play_stop_atr` ATR below the entry. Use with `opening_range_minutes: 5` and `exit: close` (no target, flat at the close) |
 
 ## Setup
 

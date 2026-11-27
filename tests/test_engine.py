@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from openbell import scanner
 from openbell.agent import parse_plan
 from openbell.alpaca import parse_ts
 from openbell.config import Config
@@ -158,6 +159,43 @@ def test_orb_trail_exit_moves_the_stop_behind_the_high(tmp_path):
     e.on_tick(Tick("AAA", OPEN + timedelta(minutes=20, seconds=5), 103.1))
     t = j.trades()[0]
     assert t["exit_reason"] == "stop" and t["r_multiple"] == 1.6
+
+
+def test_in_play_orb_buy_stop_above_a_bullish_five_minute_range(tmp_path):
+    cfg, j, e = make(tmp_path, max_position_pct=100)
+    ic = cfg.intraday
+    ic.mode, ic.opening_range_minutes, ic.exit = "in_play", 5, "close"
+    cfg.symbols = ["AAA", "BBB", "CCC"]
+    plan = DayPlan(symbols={"CCC": SymbolPlan(allow_intraday=False, note="not in play")})
+    e.start_day(SESS, {s: ctx(s) for s in cfg.symbols}, plan, cfg.symbols)
+    for s in ("AAA", "CCC"):              # range 99.5-101, opened 100, closed 100.5: bullish
+        for i in range(5):
+            e.on_bar(bar(i, 100, 101, 99.5, 100.5, sym=s))
+    for i in range(5):                    # BBB's range closed below its open: bearish
+        e.on_bar(bar(i, 100.5, 101, 99.5, 100, sym="BBB"))
+    t = lambda s, m, px: e.on_tick(Tick(s, OPEN + timedelta(minutes=m), px))
+    t("AAA", 5, 100.8)                    # range over, but below the 101.01 trigger
+    assert not e.positions
+    t("AAA", 6, 101.4)                    # trades through it: fills at the trigger
+    p = e.positions["AAA"]
+    # stop 0.1 x ATR 2.0 = 0.20 below the entry; no VWAP or volume filter; no target
+    assert (p.entry_px, p.stop, p.target) == (101.01, 100.81, None)
+    t("BBB", 6, 101.4)
+    t("CCC", 6, 101.4)                    # not in play: no entry and no SKIP
+    assert set(e.positions) == {"AAA"}
+    skips = [r["message"] for r in j.rows("SELECT message FROM events WHERE kind='SKIP'")]
+    assert skips == ["ORB: opening range did not close above its open"]
+    t("AAA", 7, 101.0)                    # 0.2 below is the stop, not reached: still held
+    e.on_clock(SESS.close - timedelta(minutes=10))
+    assert j.trades()[0]["exit_reason"] == "end-of-day flatten"
+
+
+def test_stocks_in_play_ranks_opening_volume_against_its_own_past():
+    hist = {"A": [100] * 14, "B": [100] * 14, "C": [100] * 14, "NEW": [0] * 12 + [50, 50]}
+    today = {"A": 300, "B": 150, "C": 90, "NEW": 5000}
+    # C is below its normal opening volume; NEW has only 2 sessions with trades.
+    assert scanner.stocks_in_play(today, hist, top=5, min_rvol=1.0) == [("A", 3.0), ("B", 1.5)]
+    assert scanner.stocks_in_play(today, hist, top=1, min_rvol=1.0) == [("A", 3.0)]
 
 
 def test_swing_breakout_setup_needs_an_uptrend_near_the_high():

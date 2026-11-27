@@ -207,6 +207,46 @@ async def weekly_universes(data, cfg: Config, sessions: list, start: datetime,
     return {s.day: week[firsts[s.day.isocalendar()[:2]]] for s in sessions}
 
 
+class OpeningVolumes:
+    """Each stock's volume in the first `minutes` minutes of a session, for the in-play
+    ORB. Fetched once per (symbol, session) from 1-minute bars, 200 symbols a request."""
+
+    def __init__(self, data, minutes: int) -> None:
+        self.data, self.minutes = data, minutes
+        self.vol: dict = {}             # (symbol, day) -> volume
+
+    async def load(self, symbols: list, session: Session) -> None:
+        need = [s for s in symbols if (s, session.day) not in self.vol]
+        # Alpaca's end time is inclusive: stop one second before the range's last minute ends.
+        end = session.open + timedelta(minutes=self.minutes) - timedelta(seconds=1)
+        for i in range(0, len(need), 200):
+            got = await self.data.bars(need[i:i + 200], "1Min", session.open, end, feed="sip")
+            for s in need[i:i + 200]:
+                self.vol[(s, session.day)] = sum(b.v for b in got.get(s, []))
+
+    async def in_play(self, cfg: Config, symbols: list, session: Session, before: list) -> list:
+        """`scanner.stocks_in_play` for `session`, against the sessions in `before`."""
+        from . import scanner
+        for s in before + [session]:
+            await self.load(symbols, s)
+        ic = cfg.intraday
+        return scanner.stocks_in_play({s: self.vol[(s, session.day)] for s in symbols},
+                                      {s: [self.vol[(s, b.day)] for b in before] for s in symbols},
+                                      ic.in_play_top, ic.in_play_min_rvol,
+                                      min_days=max(1, (ic.in_play_lookback * 2) // 3))
+
+
+def in_play_plan(watch: list, in_play: list) -> DayPlan:
+    """The default plan with intraday trading allowed only on today's stocks in play."""
+    from .models import SymbolPlan
+    hot = dict(in_play)
+    plan = DayPlan(summary="Default plan; intraday only on stocks in play.")
+    for s in watch:
+        plan.symbols[s] = (SymbolPlan(note=f"in play, opening volume {hot[s]:.1f}x") if s in hot
+                           else SymbolPlan(allow_intraday=False, note="not in play"))
+    return plan
+
+
 def pick_watchlist(cfg: Config, engine: Engine, daily: dict, session: Session,
                    universe: list = None) -> list:
     """Numeric scan only (no news, no agent): what a replay or simulation can reproduce.

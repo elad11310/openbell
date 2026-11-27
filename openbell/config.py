@@ -57,9 +57,21 @@ class IntradayCfg:
     # exit: "target" sells at target_r; "trail" has no target: once the high since entry
     # is trail_start_r above the entry, the stop follows trail_r below that high
     # (1 and 1: breakeven at +1R, then 1R behind). Checked once per minute bar.
+    # "close" has no target either: held until the stop or the end-of-day flatten.
     exit: str = "target"
     trail_start_r: float = 1.0
     trail_r: float = 1.0
+    # mode: "classic" = the rules above. "in_play" = stocks-in-play ORB (after Zarattini,
+    # Barbon & Aziz, 2024), replay only for now: only the in_play_top names with the
+    # highest opening volume vs their last in_play_lookback sessions (at least
+    # in_play_min_rvol x) may trade. Buy-stop one cent above the opening-range high if the
+    # range closed above its open; stop in_play_stop_atr x ATR below the entry; no VWAP
+    # or breakout-volume filter. Meant for opening_range_minutes: 5 and exit: close.
+    mode: str = "classic"
+    in_play_top: int = 20
+    in_play_min_rvol: float = 1.0
+    in_play_lookback: int = 14
+    in_play_stop_atr: float = 0.1
     max_stop_atr: float = 0.5            # stop no further than this x daily ATR
     no_entry_minutes_before_close: int = 60
     flatten_minutes_before_close: int = 10
@@ -190,8 +202,10 @@ class Config:
             raise ValueError("config: feed.poll_seconds must be at least 1")
         if len(self.symbols) > self.scanner.max_watchlist:
             raise ValueError("config: symbols is longer than scanner.max_watchlist")
-        if self.intraday.exit not in ("target", "trail"):
-            raise ValueError("config: intraday.exit must be 'target' or 'trail'")
+        if self.intraday.exit not in ("target", "trail", "close"):
+            raise ValueError("config: intraday.exit must be 'target', 'trail' or 'close'")
+        if self.intraday.mode not in ("classic", "in_play"):
+            raise ValueError("config: intraday.mode must be 'classic' or 'in_play'")
         if self.swing.entry not in ("pullback", "breakout"):
             raise ValueError("config: swing.entry must be 'pullback' or 'breakout'")
         # Above 2% per trade, a few losses in a row would do serious damage.

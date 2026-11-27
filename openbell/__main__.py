@@ -94,7 +94,8 @@ def cmd_replay(args) -> int:
     from .journal import Journal
     from .market_calendar import MarketCalendar
     from .models import DayPlan
-    from .replay import contexts_for, pick_watchlist, replay_session, weekly_universes
+    from .replay import (OpeningVolumes, contexts_for, in_play_plan, pick_watchlist,
+                         replay_session, weekly_universes)
     cfg = load_config(args.config)
     cfg.db_path = args.db
     if os.path.exists(args.db):
@@ -102,7 +103,12 @@ def cmd_replay(args) -> int:
     data = AlpacaData(cfg.alpaca_key, cfg.alpaca_secret, cfg.feed.feed)
     # Bars already downloaded by an earlier replay are read from disk (--cache "" turns it off).
     src = BarCache(data, args.cache) if args.cache else data
-    sessions = MarketCalendar().sessions_between(args.start, args.end)
+    cal = MarketCalendar()
+    sessions = cal.sessions_between(args.start, args.end)
+    in_play = cfg.intraday.enabled and cfg.intraday.mode == "in_play"
+    if in_play and not cfg.scanner.enabled:
+        print("intraday.mode in_play needs the scanner's universe (scanner.enabled: true)", file=sys.stderr)
+        return 2
     journal = Journal(args.db)
     engine = Engine(cfg, journal)
 
@@ -123,15 +129,27 @@ def cmd_replay(args) -> int:
         daily: dict = {}
         for i in range(0, len(names), 200):
             daily.update(await src.bars(names[i:i + 200], "1Day", start, sessions[-1].close, feed="sip"))
+        # In-play ORB: the sessions before each day, for its opening-volume average.
+        opening = OpeningVolumes(src, cfg.intraday.opening_range_minutes) if in_play else None
+        history = cal.sessions_between(sessions[0].day - timedelta(days=3 * cfg.intraday.in_play_lookback),
+                                       sessions[-1].day)
         # Then, session by session: pick the watchlist from data before that day, fetch
         # only that day's minute bars for the watched names, replay them through the engine.
         for s in sessions:
             watch = pick_watchlist(cfg, engine, daily, s, weekly.get(s.day) if weekly else None)
+            plan = DayPlan()
+            if opening:
+                # Known once the opening range is over; the engine trades them only after it.
+                i = next(k for k, h in enumerate(history) if h.day == s.day)
+                hot = await opening.in_play(cfg, weekly[s.day], s,
+                                            history[max(0, i - cfg.intraday.in_play_lookback):i])
+                watch = list(dict.fromkeys(watch + [x for x, _ in hot]))
+                plan = in_play_plan(watch, hot)
             live = list(dict.fromkeys(watch + [cfg.benchmark]))
             minute = await src.bars(live, "1Min", s.open, s.close, feed="sip")
             # Flatten {symbol: [bars]} into one list; replay_session sorts it by time.
             replay_session(engine, s, contexts_for(cfg, {x: daily.get(x, []) for x in live}, s),
-                           DayPlan(), [b for v in minute.values() for b in v], watch)
+                           plan, [b for v in minute.values() for b in v], watch)
             print(f"{s.day}  equity {engine.equity():,.2f}  watching {len(watch)}")
 
     asyncio.run(go())

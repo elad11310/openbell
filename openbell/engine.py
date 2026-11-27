@@ -64,6 +64,8 @@ class IntradayState:
     or_high: float = -math.inf    # opening range high; -inf so the first bar always replaces it
     or_low: float = math.inf      # opening range low;  +inf for the same reason
     or_bars: int = 0              # bars that fell inside the opening range window
+    or_open: Optional[float] = None   # first opening-range bar's open (in_play: range must close above it)
+    or_close: Optional[float] = None  # last opening-range bar's close
     or_done: bool = False         # the opening-range window has finished
     orb_taken: bool = False       # the one ORB attempt for today has been used
 
@@ -209,10 +211,12 @@ class Engine:
         if not s or not (s.open <= t.ts < s.close) or t.price <= 0:
             return
         self.now = t.ts
+        prev = self.last.get(t.symbol)          # the price before this print (buy-stop fills)
         self.last[t.symbol] = t.price
         if self.warmup:
             # Rebuilding state after a restart: update prices only, place no orders.
             self._mark_missed_trigger(t)
+            self._check_orb_in_play(t, prev)    # only marks a breakout already used
             return
         p = self.positions.get(t.symbol)
         if p:
@@ -228,8 +232,9 @@ class Engine:
                 # slippage, hence slip=False.
                 self._close(p, p.target, t.ts, "target", slip=False)
             return
-        # No position in this symbol: maybe a swing entry triggers on this price.
+        # No position in this symbol: maybe a swing (or in-play ORB) entry triggers here.
         self._check_swing(t)
+        self._check_orb_in_play(t, prev)
 
     def on_bar(self, b: Bar) -> None:
         """Handle one completed 1-minute bar: update VWAP and the opening range, and look
@@ -268,8 +273,13 @@ class Engine:
             st.or_high = max(st.or_high, b.h)
             st.or_low = min(st.or_low, b.l)
             st.or_bars += 1
+            if st.or_open is None:
+                st.or_open = b.o
+            st.or_close = b.c
             return
         st.or_done = True
+        if ic.mode == "in_play":
+            return                  # in-play entries are buy-stops, checked on ticks
         # Not a breakout (yet): already used today, too few bars to trust the range
         # (sparse IEX data in a quiet name), or no close above the range high.
         if st.orb_taken or st.or_bars < ic.min_range_bars or b.c <= st.or_high:
@@ -372,6 +382,51 @@ class Engine:
             return self._reject(t.ts, t.symbol, "SWING", "gapped too far past trigger")
         stop = round(t.price - sw.stop_atr * c.atr, 2)
         self._enter(Signal(t.symbol, "SWING", t.price, stop, None, c.swing_reason), t.ts)
+
+    def _check_orb_in_play(self, t: Tick, prev: Optional[float]) -> None:
+        """In-play ORB entry (intraday.mode: in_play): a buy-stop one cent above the
+        opening-range high, armed once the range is complete. One attempt per symbol per
+        day, as in the classic ORB. Only the names the plan leaves intraday-allowed may
+        trade; the replay allows just that day's stocks in play.
+
+        Fill: at the trigger (plus slippage) when the previous print was below it, i.e. the
+        price is assumed to pass through the level. That matters in replays, where a bar
+        becomes four ticks and the tick that crosses the level may be the bar's high; a fill
+        there would charge the whole bar's range. With no earlier print, the tick's price."""
+        ic, s = self.cfg.intraday, self.session
+        st = self.state.get(t.symbol)
+        if ic.mode != "in_play" or s is None or st is None or st.orb_taken or st.or_bars < ic.min_range_bars:
+            return
+        if t.ts < s.open + timedelta(minutes=ic.opening_range_minutes):
+            return
+        trigger = round(st.or_high + 0.01, 2)
+        if t.price < trigger:
+            return
+        st.orb_taken = True
+        if self.warmup or not ic.enabled:
+            return
+        allow = self.plan.for_symbol(t.symbol)
+        if t.symbol in self.positions or not allow.allow_intraday:
+            return
+        if not self.plan.allow_intraday:
+            return self._reject(t.ts, t.symbol, "ORB", "intraday off in today's plan")
+        if t.ts > s.close - timedelta(minutes=ic.no_entry_minutes_before_close):
+            return self._reject(t.ts, t.symbol, "ORB", "past entry cutoff")
+        if st.or_close is None or st.or_open is None or st.or_close <= st.or_open:
+            return self._reject(t.ts, t.symbol, "ORB", "opening range did not close above its open")
+        c = self.ctx.get(t.symbol)
+        if not c or c.atr <= 0:
+            return self._reject(t.ts, t.symbol, "ORB", "no daily ATR")
+        entry = trigger if prev is not None and prev < trigger else t.price
+        stop = entry - ic.in_play_stop_atr * c.atr
+        risk = entry - stop
+        if risk / entry < 0.001:
+            return self._reject(t.ts, t.symbol, "ORB", "stop too tight")
+        target = round(entry + ic.target_r * risk, 2) if ic.exit == "target" else None
+        note = f"; {allow.note}" if allow.note else ""
+        self._enter(Signal(t.symbol, "ORB", entry, round(stop, 2), target,
+                           f"buy-stop {trigger:.2f} above the {ic.opening_range_minutes}-minute range "
+                           f"({st.or_low:.2f}-{st.or_high:.2f}){note}"), t.ts)
 
     def _trail_orb(self, p: Position, high: float) -> None:
         """ORB trailing exit (intraday.exit: trail), once per minute bar after the entry.

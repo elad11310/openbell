@@ -110,6 +110,28 @@ def universe_rows_by_day(daily: dict, days: list, cfg: Config) -> dict:
     return out
 
 
+def stocks_in_play(today: dict, history: dict, top: int, min_rvol: float, min_days: int = 10) -> list:
+    """(symbol, opening relative volume) for the `top` names whose volume in the first
+    minutes today is the highest multiple of their average over the same minutes of
+    earlier sessions, best first. Used by the in-play ORB (intraday.mode: in_play).
+
+    today:   symbol -> volume in the opening minutes today
+    history: symbol -> that volume on each earlier session (zero = no trades or not listed)
+    Sessions with zero volume are left out of the average, and a name needs `min_days`
+    sessions with volume, so a new listing does not look in play just because it has
+    no past. Pure function, no I/O."""
+    rows = []
+    for sym, v in today.items():
+        past = [x for x in history.get(sym, []) if x > 0]
+        if v <= 0 or len(past) < min_days:
+            continue
+        rvol = v / (sum(past) / len(past))
+        if rvol >= min_rvol:
+            rows.append((sym, rvol))
+    rows.sort(key=lambda r: (-r[1], r[0]))
+    return rows[:top]
+
+
 async def ensure_universe(data, journal: Journal, cfg: Config, now: datetime) -> list:
     """Return the cached universe if it is fresh, otherwise rebuild it from Alpaca.
 
