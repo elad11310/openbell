@@ -53,7 +53,13 @@ class IntradayCfg:
     opening_range_minutes: int = 15
     min_range_bars: int = 3              # bars needed for a valid opening range
     rvol_min: float = 1.2                # breakout bar volume vs session average
-    target_r: float = 2.0                # take profit at 2x the risk taken
+    target_r: float = 2.0                # take profit at 2x the risk taken (exit: target)
+    # exit: "target" sells at target_r; "trail" has no target: once the high since entry
+    # is trail_start_r above the entry, the stop follows trail_r below that high
+    # (1 and 1: breakeven at +1R, then 1R behind). Checked once per minute bar.
+    exit: str = "target"
+    trail_start_r: float = 1.0
+    trail_r: float = 1.0
     max_stop_atr: float = 0.5            # stop no further than this x daily ATR
     no_entry_minutes_before_close: int = 60
     flatten_minutes_before_close: int = 10
@@ -71,6 +77,12 @@ class SwingCfg:
     trail_atr: float = 3.0
     max_chase_atr: float = 0.5           # skip if price is this far past trigger
     max_hold_days: int = 30              # calendar days
+    # entry: "pullback" (dip to the fast EMA in an uptrend, buy-stop above yesterday's
+    # high) or "breakout" (uptrend closing within breakout_near_atr of its
+    # breakout_days high, buy-stop above that high). Stops and exits are the same.
+    entry: str = "pullback"
+    breakout_days: int = 50
+    breakout_near_atr: float = 1.0
     wait_minutes_after_open: int = 5     # let the opening auction noise settle first
 
 
@@ -178,6 +190,10 @@ class Config:
             raise ValueError("config: feed.poll_seconds must be at least 1")
         if len(self.symbols) > self.scanner.max_watchlist:
             raise ValueError("config: symbols is longer than scanner.max_watchlist")
+        if self.intraday.exit not in ("target", "trail"):
+            raise ValueError("config: intraday.exit must be 'target' or 'trail'")
+        if self.swing.entry not in ("pullback", "breakout"):
+            raise ValueError("config: swing.entry must be 'pullback' or 'breakout'")
         # Above 2% per trade, a few losses in a row would do serious damage.
         if not 0 < self.risk.risk_per_trade_pct <= 2:
             raise ValueError("config: risk_per_trade_pct must be in (0, 2]")

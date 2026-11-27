@@ -85,7 +85,7 @@ class Position:
     stop: float           # current stop (moves up for swing trades)
     initial_stop: float   # stop at entry; fixed, used to measure risk ("R")
     target: Optional[float] = None
-    high_close: float = 0.0       # highest daily close since entry (swing trail)
+    high_close: float = 0.0       # swing: highest daily close since entry; ORB trail: highest price
     exit_flag: Optional[str] = None  # set pre-market: exit at the open, with reason
 
     @property

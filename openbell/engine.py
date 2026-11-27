@@ -261,6 +261,9 @@ class Engine:
         # breakout bar is compared against the bars before it rather than diluting itself.
         avg_vol = sum(st.vols) / len(st.vols) if st.vols else 0.0
         st.vols.append(b.v)
+        p = self.positions.get(b.symbol)
+        if p and p.strategy == "ORB" and ic.exit == "trail" and b.ts >= p.entry_ts:
+            self._trail_orb(p, b.h)
         if b.ts < s.open + timedelta(minutes=ic.opening_range_minutes):
             st.or_high = max(st.or_high, b.h)
             st.or_low = min(st.or_low, b.l)
@@ -301,7 +304,8 @@ class Engine:
         # the tiny risk would make the share count huge.
         if risk <= 0 or risk / b.c < 0.001:
             return self._reject(end, b.symbol, "ORB", "stop too tight")
-        sig = Signal(b.symbol, "ORB", b.c, round(stop, 2), round(b.c + ic.target_r * risk, 2),
+        target = round(b.c + ic.target_r * risk, 2) if ic.exit == "target" else None
+        sig = Signal(b.symbol, "ORB", b.c, round(stop, 2), target,
                      f"close {b.c:.2f} > opening range high {st.or_high:.2f}, "
                      f"above VWAP {vwap:.2f}, volume {b.v / avg_vol:.1f}x")
         self._enter(sig, end)
@@ -368,6 +372,22 @@ class Engine:
             return self._reject(t.ts, t.symbol, "SWING", "gapped too far past trigger")
         stop = round(t.price - sw.stop_atr * c.atr, 2)
         self._enter(Signal(t.symbol, "SWING", t.price, stop, None, c.swing_reason), t.ts)
+
+    def _trail_orb(self, p: Position, high: float) -> None:
+        """ORB trailing exit (intraday.exit: trail), once per minute bar after the entry.
+
+        `high_close` holds the highest price since entry for an ORB position. Once it is
+        trail_start_r above the entry, the stop is kept trail_r below it and only moves up.
+        The bars also run during a restart warm-up, so the trail is rebuilt the same way."""
+        ic = self.cfg.intraday
+        r = p.risk_per_share
+        p.high_close = max(p.high_close, high)
+        if p.high_close < p.entry_px + ic.trail_start_r * r:
+            return
+        stop = round(p.high_close - ic.trail_r * r, 2)
+        if stop > p.stop:
+            p.stop = stop
+            self.j.save_position(p)
 
     def _mark_missed_trigger(self, t: Tick) -> None:
         """During the warm-up after a mid-session start: if today's bars already reached a

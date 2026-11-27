@@ -138,6 +138,42 @@ def test_orb_stop_fills_at_tick_through_stop(tmp_path):
     assert t["exit_reason"] == "stop" and t["exit_px"] == 100.2 and t["r_multiple"] == -1.3
 
 
+def test_orb_trail_exit_moves_the_stop_behind_the_high(tmp_path):
+    cfg, j, e = make(tmp_path, max_position_pct=100)
+    cfg.intraday.exit = "trail"                      # breakeven at +1R, then 1R behind the high
+    e.start_day(SESS, {"AAA": ctx()}, DayPlan())
+    feed_opening_range(e)
+    e.on_bar(bar(15, 100.5, 101.6, 100.4, 101.5, v=2000))   # entry 101.5, stop 100.5, R = 1.00
+    p = e.positions["AAA"]
+    assert p.target is None and p.stop == 100.5
+    e.on_bar(bar(16, 101.5, 102.4, 101.4, 102.3))   # high +0.9R: not yet
+    assert p.stop == 100.5
+    e.on_bar(bar(17, 102.3, 103.0, 102.2, 102.9))   # high 103.0 = +1.5R: stop 102.0
+    assert p.stop == 102.0 and j.load_positions()["AAA"].stop == 102.0   # saved for a restart
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=18, seconds=5), 104.0))   # no 2R target any more
+    assert "AAA" in e.positions
+    e.on_bar(bar(18, 102.9, 104.2, 102.8, 104.0))   # stop 103.2
+    e.on_bar(bar(19, 104.0, 104.1, 103.4, 103.5))   # lower high: the stop never moves down
+    assert p.stop == 103.2
+    e.on_tick(Tick("AAA", OPEN + timedelta(minutes=20, seconds=5), 103.1))
+    t = j.trades()[0]
+    assert t["exit_reason"] == "stop" and t["r_multiple"] == 1.6
+
+
+def test_swing_breakout_setup_needs_an_uptrend_near_the_high():
+    cfg = Config().swing
+    cfg.entry = "breakout"
+    up = [Bar("A", OPEN + timedelta(days=i), 100 + i, 101 + i, 99 + i, 100.5 + i, 1) for i in range(80)]
+    # Closed 0.5 below the 50-day high of 180 (ATR about 2): buy-stop one cent above it.
+    c = build_daily_context("A", up, cfg)
+    assert c.swing_trigger == pytest.approx(180.01) and "50-day high" in c.swing_reason
+    # Still an uptrend, but 8 below the high: too far, no setup.
+    off = up + [Bar("A", OPEN + timedelta(days=80), 175, 176, 171, 172, 1)]
+    assert build_daily_context("A", off, cfg).swing_trigger is None
+    down = [Bar("A", OPEN + timedelta(days=i), 200 - i, 201 - i, 199 - i, 199.5 - i, 1) for i in range(80)]
+    assert build_daily_context("A", down, cfg).swing_trigger is None
+
+
 # Two cases: (volume 1000 = only 1x average) -> rejected with a "volume" SKIP;
 # (close 100.9, not above the range high 101) -> not a breakout at all, so no SKIP event.
 @pytest.mark.parametrize("vol,close,why", [(1000, 101.5, "volume"), (2000, 100.9, None)])

@@ -159,6 +159,14 @@ activity log. Open swing positions are not sold to make room.
 These are sensible, well-known rule sets, not a proven edge. Treat the first
 months of paper results as the test.
 
+**Variants for replay experiments.** Two switches change one rule each. The defaults are
+the rules above:
+
+| Setting | Default | Alternative |
+|---|---|---|
+| `intraday.exit` | `target` (sell at 2R) | `trail`: no target. Once the high since entry is `trail_start_r` above the entry, the stop follows `trail_r` below that high (checked each minute bar) |
+| `swing.entry` | `pullback` | `breakout`: uptrend closing within `breakout_near_atr` ATR of its `breakout_days` high; buy-stop one cent above that high |
+
 ## Setup
 
 ```bash

@@ -126,7 +126,8 @@ def build_daily_context(symbol: str, bars: Sequence[Bar], cfg: SwingCfg) -> Opti
     # Enough history for the slowest indicator (EMA50), ATR (period + 1 bars) and the
     # 20-day return (21 closes), plus one spare. Too-short histories (new listings,
     # data gaps) are skipped rather than producing unreliable numbers.
-    need = max(cfg.ema_slow, cfg.atr_period + 1, 21) + 1
+    need = max(cfg.ema_slow, cfg.atr_period + 1, 21,
+               cfg.breakout_days if cfg.entry == "breakout" else 0) + 1
     if len(bars) < need:
         return None
     closes = [b.c for b in bars]
@@ -155,6 +156,17 @@ def build_daily_context(symbol: str, bars: Sequence[Bar], cfg: SwingCfg) -> Opti
     #   held        - yesterday still closed above the 50-day EMA, so the dip did not
     #                 break the trend.
     uptrend = last.c > es and ef > es
+    if cfg.entry == "breakout":
+        # Breakout setup: in an uptrend, yesterday closed within breakout_near_atr ATRs of
+        # the highest high of the last breakout_days sessions; buy if today trades above
+        # that high. Far below the high there is no setup, so the scanner does not fill
+        # the swing list with triggers that cannot fire.
+        top = max(b.h for b in bars[-cfg.breakout_days:])
+        if uptrend and a > 0 and top - last.c <= cfg.breakout_near_atr * a:
+            ctx.swing_trigger = round(top + 0.01, 2)
+            ctx.swing_reason = (f"uptrend (close {last.c:.2f} > EMA{cfg.ema_slow} {es:.2f}), "
+                                f"near the {cfg.breakout_days}-day high {top:.2f}; buy-stop {ctx.swing_trigger:.2f}")
+        return ctx
     pulled_back = last.l <= ef + cfg.pullback_atr * a
     held = last.c > es
     if uptrend and pulled_back and held and a > 0:
