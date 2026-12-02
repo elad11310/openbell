@@ -204,8 +204,9 @@ the day they were downloaded; delete the file to start fresh.
 
 `python -m openbell forward` asks whether the agent can rank stocks, without trading. Start
 it up to 4 hours before the open. It waits until 25 minutes before, runs the live scan and
-gate, then has the agent score every candidate from 0 to 100 on beating SPY from today's open
-to today's close. Scores go to `forward.db`; the paper account is not touched. Scores that
+gate on up to 100 candidates (the live app keeps 45), then has the agent score each one from 0
+to 100 against the others, on how well it should do against SPY from today's open to today's
+close. Scores go to `forward.db`; the paper account is not touched. Scores that
 arrive after the open are thrown away, and a missed day stays missed.
 
 `python -m openbell forward --report` shows the results so far, and `--dry-run` scores now and
@@ -214,6 +215,12 @@ recorded days: the daily rank correlation between score and return needs t of at
 the top 5 must beat SPY on average after 0.08% a day in costs. Changing the model, effort,
 scoring prompt, scanner or swing settings starts a new count. A pass shows ranking skill, not
 proof of beating SPY.
+
+The report also shows how the same top 5 would have done with other entries and exits, fixed
+before day 1: A buys 15 minutes after the open, B buys only above the high of the first 15
+minutes (not in the last hour), C buys at the open with a stop 5% below entry. All sell at the
+close. Each is measured against SPY over the minutes it holds the stock, after costs. They are
+side measures and do not affect the verdict.
 
 On the development PC a Windows task named "OpenBell forward test" starts it on weekdays at
 14:45 Israel time and writes to `forward.log`. In PowerShell:

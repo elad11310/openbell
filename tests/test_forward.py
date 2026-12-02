@@ -77,6 +77,7 @@ def test_record_saves_scores_and_gate_once_and_leaves_the_live_database_alone(mo
     sess, cfg, db, _ = morning
     assert asyncio.run(F.record(cfg, db)) == 0
     rows = saved(db)
+    assert cfg.scanner.candidates == F.CANDIDATES and rows["HOTA"]["setup"] == F.setup_id(cfg)
     assert set(rows) == {"HOT" + x for x in "ABCDEF"}
     assert rows["HOTA"]["score"] == 50 and rows["HOTF"]["score"] == 55
     assert rows["HOTA"]["gate"] == 0 and rows["HOTB"]["gate"] == 1
@@ -160,6 +161,43 @@ def test_day_results_use_open_to_close_minus_spy_and_costs():
     assert F.day_results(rows, daily, "SPY", days, 4) == ([], 0)      # window not over yet
 
 
+def test_entry_and_exit_versions():
+    sess = MarketCalendar().current_or_next(datetime(2026, 11, 10, 5, tzinfo=UTC))
+    cost = F.COST_PCT
+
+    def minute(i, o, h, low, c):
+        return Bar("X", sess.open + timedelta(minutes=i), o, h, low, c, 1e3)
+    day = Bar("X", sess.open, 100, 120, 90, 110, 1e6)                  # +10% open to close
+    spy = Bar("SPY", sess.open, 200, 210, 200, 202, 1e6)               # +1%
+    spy_min = [minute(0, 200, 200, 200, 200), minute(15, 201, 201, 201, 201), minute(40, 201, 201, 201, 201.5)]
+    calm = [minute(0, 100, 104, 99, 102), minute(15, 103, 103.5, 102, 103)]
+
+    # Never above the first 15 minutes' high (104) and never 5% down: B stays in SPY, C = main.
+    v = F.versions(sess, day, spy, calm, spy_min)
+    assert v["main"] == v["C"] == pytest.approx(10 - 1 - cost)
+    assert v["A"] == pytest.approx((110 / 103 - 202 / 201) * 100 - cost)
+    assert v["B"] == 0
+
+    # Breakout inside a minute fills at the high; a minute that opens above it fills at its open.
+    v = F.versions(sess, day, spy, calm + [minute(40, 103, 105, 103, 105)], spy_min)
+    assert v["B"] == pytest.approx((110 / 104 - 202 / 201.5) * 100 - cost)
+    v = F.versions(sess, day, spy, calm + [minute(40, 106, 107, 105, 106)], spy_min)
+    assert v["B"] == pytest.approx((110 / 106 - 202 / 201.5) * 100 - cost)
+    late = int((sess.close - sess.open).total_seconds() / 60) - 60     # the last hour is too late
+    assert F.versions(sess, day, spy, calm + [minute(late, 106, 107, 105, 106)], spy_min)["B"] == 0
+
+    # Stop at 95, or at the open of a minute that starts below it; SPY is held again from then on.
+    v = F.versions(sess, day, spy, calm + [minute(40, 97, 97, 94, 96)], spy_min)
+    assert v["C"] == pytest.approx((95 / 100 - 201.5 / 200) * 100 - cost)
+    v = F.versions(sess, day, spy, calm + [minute(40, 93, 94, 92, 93)], spy_min)
+    assert v["C"] == pytest.approx((93 / 100 - 201.5 / 200) * 100 - cost)
+
+    # Bars outside the session are ignored, and missing minutes give no result.
+    after = int((sess.close - sess.open).total_seconds() / 60)
+    assert F.versions(sess, day, spy, calm + [minute(after, 50, 200, 50, 60)], spy_min)["C"] == v["main"]
+    assert F.versions(sess, day, spy, [], spy_min) is None
+
+
 def test_statistics_and_verdict():
     assert F.rank_corr([1, 2, 3], [9, 5, 1]) == pytest.approx(-1)
     assert F.rank_corr([5, 5, 5], [1, 2, 3]) == 0
@@ -192,4 +230,5 @@ def test_report_reads_saved_scores_and_prices(morning, monkeypatch, capsys):
     monkeypatch.setattr(F, "TOP", 3)                                  # six names are in this market
     assert asyncio.run(F.report(cfg, db)) == 0
     out = capsys.readouterr().out
+    assert "Entry/exit versions" in out and "3 stock-days without minute prices" in out
     assert "Sessions missed: 0" in out and "1 finished days, 0 stock-days" in out and "Day 1 of 120" in out
