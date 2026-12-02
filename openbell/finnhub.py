@@ -77,6 +77,20 @@ class Finnhub:
         if not self.active:
             return {}
         out: dict = {}
+        # httpx.AsyncClient is a context manager, so we can reuse the same connection for all symbols. Each symbol is a separate call because Finnhub has no batch endpoint for this metric.
+        # It's the async version of requests: an HTTP client whose calls can be awaited.
+        # It keeps a connection pool. The first request opens a connection (DNS, TCP, TLS handshake). 
+        # Later requests to the same host reuse it, which is much faster than reconnecting 400 times. That's why the client is created once, outside the loop.
+        # async with guarantees the client is closed when the block ends, even if an exception happens, so no sockets leak.
+        # timeout=20 means 20 seconds for each phase (connecting, sending, waiting for data, getting a pooled connection). It is not a 20-second total.
+        # Important: this loop is sequential, on purpose
+        # Each await finishes before the next symbol starts. So async does not make this function faster. 
+        # What it buys is that the rest of the program stays alive during all the waiting: 
+        # other coroutines (a heartbeat, a dashboard, another data fetch) can run while this one waits on the network or sleeps.
+        # That's also why it's asyncio.sleep(1.1), not time.sleep(1.1). The latter would freeze the entire event loop, along with everything else in the program, for that second.
+        # Running all symbols at once with asyncio.gather would be much faster, but would blow through the rate limit and trigger 429s. 
+        # The sequential design with sleeps is the deliberate trade-off. 
+        # The cost is time: 400 symbols at about 1.4 s each is roughly 9 minutes, so this is presumably called on a shortlist rather than the whole universe.
         async with httpx.AsyncClient(timeout=20) as c:
             for sym in symbols:
                 try:
@@ -87,13 +101,14 @@ class Finnhub:
                         # rather than delaying the whole pre-market scan.
                         await asyncio.sleep(5)
                         continue
-                    r.raise_for_status()
+                    r.raise_for_status() #raise_for_status() raises on other 4xx and 5xx errors.
                     m = r.json().get("metric") or {}
                     # Prefer net profit margin; fall back to earnings per share. Either
                     # one above zero means the company made money over the last 12 months.
-                    v = m.get("netProfitMarginTTM")
+                    # TTM = trailing twelve months, the last four quarters. 
+                    v = m.get("netProfitMarginTTM") # net income ÷ revenue, A company earning $12 on every $100 of sales has 12%.
                     if v is None:
-                        v = m.get("epsTTM")
+                        v = m.get("epsTTM") # net income ÷ number of shares. It's the fallback when margin is missing. 
                     if v is not None:
                         out[sym] = v > 0
                 except Exception as e:

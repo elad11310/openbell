@@ -26,7 +26,7 @@ intraday: # opening-range breakout, flat by the close
   flatten_minutes_before_close: 10
 
 swing: # trend pullback, held for days with an ATR trail
-  enabled: true
+  enabled: false # off since 2026-11-30: no edge in replay; intraday only for now
   ema_fast: 20
   ema_slow: 50
   atr_period: 14
@@ -49,7 +49,7 @@ scanner: # picks each day's watchlist before the open
 
 agent:
   enabled: true
-  model: claude-haiku-5-5
+  model: claude-opus-5-5
   effort: medium # how much the model thinks: low | medium | high | xhigh | max
 
 feed:

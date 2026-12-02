@@ -1,9 +1,10 @@
 """Command-line entry point: `python -m openbell <command>`. START READING HERE.
 
-WHAT: Parses the command line and dispatches to one of four commands:
+WHAT: Parses the command line and dispatches to one of five commands:
         run      trade live NYSE sessions on paper, forever    (needs Alpaca keys)
         sim      synthetic market through the real engine       (no keys needed)
         replay   real historical minute bars through the engine (needs Alpaca keys)
+        forward  save the agent's stock scores before the open, no trades (needs all keys)
         doctor   check every external service with your keys
       Global option: `--config PATH` (default config.yaml), placed before the command.
 HOW:  `python -m openbell` makes Python run this file as `__main__`. `argparse` builds
@@ -159,6 +160,18 @@ def cmd_replay(args) -> int:
     return 0
 
 
+def cmd_forward(args) -> int:
+    """Forward test of the agent: save today's scores before the open, or show the results."""
+    from .alpaca import FatalFeedError
+    from .forward import record, report
+    cfg = load_config(args.config)
+    try:
+        return asyncio.run(report(cfg, args.db) if args.report else record(cfg, args.db, args.dry_run))
+    except FatalFeedError as e:
+        print(f"Cannot run the forward test: {e}", file=sys.stderr)
+        return 2
+
+
 def cmd_doctor(args) -> int:
     """Check Alpaca, Finnhub and Anthropic with the configured keys; exit 1 on any failure."""
     from .doctor import run
@@ -188,6 +201,11 @@ def main() -> int:
     r.add_argument("--cache", default="bars_cache.db",
                    help='downloaded bars are kept here for later replays ("" = no cache)')
     r.set_defaults(fn=cmd_replay)
+    f = sub.add_parser("forward", help="score today's candidates before the open, without trading")
+    f.add_argument("--report", action="store_true", help="show the results so far")
+    f.add_argument("--dry-run", action="store_true", help="score now and save nothing")
+    f.add_argument("--db", default="forward.db")        # separate from the paper account
+    f.set_defaults(fn=cmd_forward)
     args = ap.parse_args()
     return args.fn(args)                                # dispatch to the chosen cmd_* function
 

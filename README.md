@@ -200,6 +200,26 @@ Downloaded bars are kept in `bars_cache.db`, so a second replay over the same da
 downloads nothing (`--cache ""` turns this off). Cached prices are split-adjusted as of
 the day they were downloaded; delete the file to start fresh.
 
+## Forward test of the agent
+
+`python -m openbell forward` asks whether the agent can rank stocks, without trading. Start
+it up to 4 hours before the open. It waits until 25 minutes before, runs the live scan and
+gate, then has the agent score every candidate from 0 to 100 on beating SPY from today's open
+to today's close. Scores go to `forward.db`; the paper account is not touched. Scores that
+arrive after the open are thrown away, and a missed day stays missed.
+
+`python -m openbell forward --report` shows the results so far, and `--dry-run` scores now and
+saves nothing. The pass test was fixed before day 1 and is judged once, on the first 120
+recorded days: the daily rank correlation between score and return needs t of at least 2, and
+the top 5 must beat SPY on average after 0.08% a day in costs. Changing the model, effort,
+scoring prompt, scanner or swing settings starts a new count. A pass shows ranking skill, not
+proof of beating SPY.
+
+On the development PC a Windows task named "OpenBell forward test" starts it on weekdays at
+14:45 Israel time and writes to `forward.log`. In PowerShell:
+`Disable-ScheduledTask "OpenBell forward test"` and `Enable-ScheduledTask "OpenBell forward test"`
+turn it off and on, and `Stop-ScheduledTask` / `Start-ScheduledTask` stop or start today's run.
+
 ## What has and has not been verified
 
 - Verified here: the engine, risk limits, calendar, journal, restart recovery, plan
