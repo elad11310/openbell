@@ -207,6 +207,11 @@ def mean_t(x: list, lag: int) -> tuple:
     return m, (m / (var / n) ** 0.5 if var > 1e-18 else 0.0)
 
 
+def t_text(x: list, lag: int) -> str:
+    """'t +1.2' for the report, or 't   n/a' when one day cannot measure its own noise."""
+    return f"t {mean_t(x, lag)[1]:+5.1f}" if len(x) >= 2 else "t   n/a"
+
+
 def day_results(rows: list, daily: dict, benchmark: str, sessions: list, hold: int) -> tuple:
     """One dict per recorded day whose window of `hold` sessions is over, and the number of
     stocks left out for lack of prices. Returns are in %, official open to official close.
@@ -301,9 +306,9 @@ async def report_versions(src, days: list, daily: dict, benchmark: str, sessions
     print(f"\nEntry/exit versions, top {TOP} against SPY after costs (side measure, not in the verdict): "
           f"{len(results)} days, {missing} stock-days without minute prices")
     for k, label in VERSIONS.items():
-        if len(results) >= 2:
-            m, t = mean_t([r[k] for r in results], 0)
-            print(f"  {k:4s} {label:52s} {m:+7.3f}%  t {t:+5.1f}")
+        if results:
+            x = [r[k] for r in results]
+            print(f"  {k:4s} {label:52s} {st.mean(x):+7.3f}%  {t_text(x, 0)}")
 
 
 def verdict(days: list) -> str:
@@ -356,9 +361,8 @@ async def report(cfg: Config, db: str) -> int:
                                  ("list_vs_spy", "all candidates minus SPY", "%"),
                                  ("gate", "gate approved minus rejected", "%")):
             x = [d[key] for d in days if d[key] is not None]
-            if len(x) >= 2:
-                m, t = mean_t(x, hold - 1)
-                print(f"  {label:36s} {m:+7.3f}{unit:1s}  t {t:+5.1f}  ({len(x)} days)")
+            if x:
+                print(f"  {label:36s} {st.mean(x):+7.3f}{unit:1s}  {t_text(x, hold - 1)}  ({len(x)} days)")
         if hold == 1:
             print("  " + verdict(days))
             same_day = days
