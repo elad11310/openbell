@@ -122,8 +122,12 @@ def test_record_saves_scores_and_gate_once_and_leaves_the_live_database_alone(mo
     scan = {r["symbol"]: r for r in Journal(db).rows("SELECT * FROM scan")}
     assert set(scan) == set(rows) and "gap_pct" in json.loads(scan["HOTA"]["metrics"])
     assert "earnings_timing" in scan["HOTA"].keys()
+    # The extra answers for the averaged agent, beside the main one.
+    runs = Journal(db).rows("SELECT * FROM forecast_runs")
+    assert sorted({r["run"] for r in runs}) == [2, 3] and len(runs) == 12
+    assert {r["setup"] for r in runs} == {F.setup_id(cfg)}
     assert asyncio.run(F.record(cfg, db)) == 0         # a second run the same day changes nothing
-    assert saved(db) == rows
+    assert saved(db) == rows and len(Journal(db).rows("SELECT * FROM forecast_runs")) == 12
     assert not (tmp_path / "live.db").exists()
 
 
@@ -165,6 +169,16 @@ def test_a_failing_web_agent_does_not_touch_the_main_test(morning):
     assert len(FakeAnthropic.web_requests) == 4      # asked twice, each pausing once
 
 
+def test_failing_extra_answers_do_not_touch_the_main_test(morning, monkeypatch):
+    sess, cfg, db, _ = morning
+
+    def broken(self, candidates):
+        raise ValueError("cut off")
+    monkeypatch.setattr(F.ForwardAgent, "score_extra", broken)
+    assert asyncio.run(F.record(cfg, db)) == 0
+    assert len(saved(db)) == 6 and Journal(db).rows("SELECT * FROM forecast_runs") == []
+
+
 def test_parse_web_keeps_only_new_allowed_extras():
     names = ["A", "B"]
     reply = {"scores": [{"ticker": t, "score": 1, "reason": ""} for t in names],
@@ -194,8 +208,9 @@ def test_record_does_nothing_far_from_a_session_and_dry_run_saves_nothing(mornin
     assert saved(db) == {}
 
 
-def test_scoring_is_tried_twice(morning):
+def test_scoring_is_tried_twice(morning, monkeypatch):
     _, cfg, db, _ = morning
+    monkeypatch.setattr(F, "EXTRA_RUNS", 0)            # the extra answers would share the failures
     FakeAnthropic.fail_scores = 2
     assert asyncio.run(F.record(cfg, db)) == 1 and saved(db) == {}
     assert len(web_saved(db)) == 7                    # the web agent was saved all the same
@@ -274,6 +289,37 @@ def test_simple_rules_pick_from_the_same_candidates_with_the_morning_numbers(cap
     assert "+0.000%" in out["smallest gap (or gap down)"]                 # the agent's own picks
     assert f"{4.5 - 1 - F.COST_PCT:+.3f}%" in out[f"any {F.TOP} (all candidates)"]
     assert "no day with enough numbers" in out["most volume yesterday"]
+
+
+def test_averaged_agent_scores_each_stock_by_the_mean_of_its_answers(capsys):
+    days = [s.day for s in MarketCalendar().sessions_between("2026-11-09", "2026-11-11")]
+    day = days[0].isoformat()
+    ts = datetime(days[0].year, days[0].month, days[0].day, 5, tzinfo=UTC)
+    # S0 gains 0% open to close, ... S9 9%; SPY 1%.
+    daily = {f"S{i}": [Bar(f"S{i}", ts, 100, 100 + i, 100, 100 + i, 1e6)] for i in range(10)}
+    daily["SPY"] = [Bar("SPY", ts, 100, 101, 100, 101, 1e6)]
+    made = day + "T14:08:00+00:00"
+    # The main answer likes S0 most; the two extra answers both order the stocks correctly.
+    rows = [{"day": day, "symbol": f"S{i}", "score": 100 if i == 0 else 10 * i, "rank": 10 - i, "gate": 1,
+             "made_at": made, "setup": "s"} for i in range(10)]
+    runs = [{"day": day, "symbol": f"S{i}", "score": 10 * i, "run": run, "setup": "s"}
+            for i in range(10) for run in (2, 3)]
+    runs.append({"day": "2026-11-11", "symbol": "S1", "score": 1, "run": 2, "setup": "s"})   # incomplete day
+    runs.append({"day": day, "symbol": "S1", "score": 1, "run": 9, "setup": "old"})           # other setup
+    main, _ = F.day_results(rows, daily, "SPY", days, 1)
+    assert main[0]["top_net"] == pytest.approx((0 + 6 + 7 + 8 + 9) / 5 - 1 - F.COST_PCT)
+    F.report_avg(rows, runs, daily, "SPY", days, main)
+    out = capsys.readouterr().out
+    assert "Agent averaged over 3 answers" in out and "1 days with every answer" in out
+    # S0 averages 33, so it leaves the top 5: S5..S9 average 7%, one point better than main.
+    line = next(x for x in out.splitlines() if f"top {F.TOP} minus SPY" in x)
+    assert f"{7 - 1 - F.COST_PCT:+.3f}%" in line
+    line = next(x for x in out.splitlines() if "minus the main agent" in x and "%" in x)
+    assert "+1.000%" in line
+    line = next(x for x in out.splitlines() if "two answers agree" in x)
+    assert "top 5 shared 4.3 of 5" in line                            # 4, 4 and 5 shared
+    F.report_avg(rows, [], daily, "SPY", days, main)                  # nothing saved: no section
+    assert capsys.readouterr().out == ""
 
 
 def test_entry_and_exit_versions():
@@ -399,6 +445,9 @@ def test_report_reads_saved_scores_and_prices(morning, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Entry/exit versions" in out and "3 stock-days without minute prices" in out
     assert "Simple rules on the same candidates" in out and "biggest gap up" in out
+    # The fake gives the same answer every time, so the averaged agent equals the main one.
+    assert "Agent averaged over 3 answers" in out
+    assert next(x for x in out.splitlines() if "two answers agree" in x).split()[5] == "+1.000"
     assert "Sessions missed: 0" in out and "1 finished days, 0 stock-days" in out and "Day 1 of 120" in out
     # The web agent: same measures, its difference from the main agent, and its own pick DULLA,
     # which made +1% open to close like SPY: 0 minus costs.

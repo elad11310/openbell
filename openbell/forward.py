@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import logging
 import statistics as st
@@ -66,6 +67,11 @@ WEB_EXTRA = 5            # most stocks it may add from outside the candidates
 WEB_MAX_TOKENS = 32000   # streamed, so above the plain-call limit
 WEB_PAUSES = 5           # most times a paused search turn is resumed
 
+# The averaged agent, added on day 2: the main agent asked EXTRA_RUNS more times on the same
+# input at the same moment. The report averages each stock's score over all the answers, because
+# one answer is noisy (on Dec 4 two answers shared only 2 of their top 5 on average).
+EXTRA_RUNS = 2
+
 # Half spreads already looked up, so a report only downloads quotes for new trades.
 SPREAD_SCHEMA = """CREATE TABLE IF NOT EXISTS spread (
     symbol TEXT, minute TEXT, half_pct REAL, PRIMARY KEY(symbol, minute))"""
@@ -81,6 +87,11 @@ WEB_TABLE = """CREATE TABLE IF NOT EXISTS forecast_web (
 # {title, url, age}, or {"error": code}. The page text comes back encrypted, so it is not kept.
 SEARCH_TABLE = """CREATE TABLE IF NOT EXISTS web_search (
     day TEXT, setup TEXT, n INTEGER, query TEXT, results TEXT, PRIMARY KEY (day, n))"""
+
+# The extra answers, one row per stock and answer (run 2, 3, ...); run 1 is `forecast` itself.
+RUNS_TABLE = """CREATE TABLE IF NOT EXISTS forecast_runs (
+    day TEXT, symbol TEXT, made_at TEXT, setup TEXT, run INTEGER, score INTEGER, reason TEXT,
+    PRIMARY KEY (day, symbol, run))"""
 
 SCORE_SYSTEM = """You take part in a forecasting test on US stocks. No trades are made. Order the \
 stocks in the list by how well you expect each to do against the S&P 500 (SPY) from today's \
@@ -227,6 +238,10 @@ class ForwardAgent(Agent):
         return self._ask_json("forecast", SCORE_SYSTEM, json.dumps(self.rows(candidates), default=str),
                               SCORE_SCHEMA, lambda t: parse_scores(t, names))
 
+    def score_extra(self, candidates: list) -> dict:
+        """One more answer to the same question, for the averaged agent."""
+        return self.score(candidates)
+
     def score_web_twice(self, candidates: list, allowed: set, now: datetime) -> tuple:
         """score_web, asked again once if the answer fails (a call takes about a minute)."""
         try:
@@ -284,6 +299,7 @@ async def record(cfg: Config, db: str, dry_run: bool = False) -> int:
     live.journal.db.execute(SCHEMA)
     live.journal.db.execute(WEB_TABLE)
     live.journal.db.execute(SEARCH_TABLE)
+    live.journal.db.execute(RUNS_TABLE)
     sess = live.cal.current_or_next(runner.utcnow())
     day = sess.day.isoformat()
     if not dry_run:
@@ -307,7 +323,10 @@ async def record(cfg: Config, db: str, dry_run: bool = False) -> int:
     if not live.journal.rows("SELECT 1 FROM forecast_web WHERE day=? LIMIT 1", (day,)):
         web = asyncio.create_task(asyncio.to_thread(
             agent.score_web_twice, agent.candidates, set(live.journal.load_universe()[0]), runner.utcnow()))
+    extra = [asyncio.create_task(asyncio.to_thread(agent.score_extra, agent.candidates))
+             for _ in range(EXTRA_RUNS)]
     code = await _record_main(cfg, db, live, agent, sess, dry_run)
+    await _record_runs(cfg, live, sess, dry_run, code, extra)
     if web:
         await _record_web(cfg, live, agent, sess, dry_run, web)
     return code
@@ -344,6 +363,30 @@ async def _record_main(cfg: Config, db: str, live, agent: ForwardAgent, sess: Se
                        for x in agent.candidates if x.symbol in scores])
     print(f"{day}: {len(scores)} scores saved to {db}.")
     return 0
+
+
+async def _record_runs(cfg: Config, live, sess: Session, dry_run: bool, main_code: int, tasks: list) -> None:
+    """Save the extra answers, only beside a saved main answer: an average needs it."""
+    day = sess.day.isoformat()
+    got = []
+    for i, task in enumerate(tasks):
+        try:
+            got.append((i + 2, await task))
+        except Exception as e:           # logged with the reply by _ask_json
+            print(f"{day}: extra answer {i + 2} failed: {type(e).__name__}: {e}")
+    now = runner.utcnow()
+    if dry_run or main_code != 0 or not got:
+        print(f"{day}: {len(got)} extra answers, not saved"
+              + (" (dry run)." if dry_run else " (no main answer)." if main_code else "."))
+        return
+    if now >= sess.open:
+        print(f"{day}: the extra answers arrived after the open and were thrown away.")
+        return
+    with live.journal.db as c:
+        c.executemany("INSERT INTO forecast_runs VALUES(?,?,?,?,?,?,?)",
+                      [(day, sym, now.isoformat(), setup_id(cfg), run, *v)
+                       for run, scores in got for sym, v in scores.items()])
+    print(f"{day}: {len(got)} extra answers saved for the averaged agent.")
 
 
 async def _record_web(cfg: Config, live, agent: ForwardAgent, sess: Session, dry_run: bool, task) -> None:
@@ -565,16 +608,9 @@ async def report_versions(src, journal: Journal, days: list, daily: dict, benchm
             print(f"  {k:4s} {label:52s} {st.mean(x):+7.3f}%  {t_text(x, 0)}{note}")
 
 
-def report_web(rows: list, daily: dict, benchmark: str, dates: list, main_days: list) -> None:
-    """The second agent: the same measures, the difference from the main agent on the same days,
-    and how its own added stocks did (open to close minus SPY, after COST_PCT)."""
-    if not rows:
-        return
-    setup = rows[-1]["setup"]
-    rows = [r for r in rows if r["setup"] == setup]
-    days, missing = day_results([r for r in rows if not r["added"]], daily, benchmark, dates, 1)
-    print(f"\nAgent + web search ({setup}, side test): {len(days)} finished days, "
-          f"{missing} stock-days without prices")
+def _vs_main(days: list, main_days: list) -> None:
+    """Rank correlation and top TOP of a side agent, each followed by its difference from the
+    main agent on the same days."""
     main = {d["day"]: d for d in main_days}
     both = [(d, main[d["day"]]) for d in days if d["day"] in main]
     for key, label in (("corr", "rank correlation"), ("top_net", f"top {TOP} minus SPY, after costs")):
@@ -586,6 +622,50 @@ def report_web(rows: list, daily: dict, benchmark: str, dates: list, main_days: 
         if diff:
             print(f"  {'  minus the main agent, same days':36s} {st.mean(diff):+7.3f}{unit:1s}  "
                   f"{t_text(diff, 0)}  ({len(diff)} days)")
+
+
+def report_avg(rows: list, runs: list, daily: dict, benchmark: str, dates: list, main_days: list) -> None:
+    """The averaged agent: each stock's score averaged over the main answer and the extra ones
+    (days with every extra answer only), how much the answers agree, and the usual measures
+    beside the main agent. rows: the main test's rows, one setup."""
+    runs = [r for r in runs if r["setup"] == rows[-1]["setup"]]
+    if not runs:
+        return
+    answers: dict = {}                   # day -> run -> {symbol: score}
+    for r in rows:
+        answers.setdefault(r["day"], {}).setdefault(1, {})[r["symbol"]] = r["score"]
+    for r in runs:
+        answers.setdefault(r["day"], {}).setdefault(r["run"], {})[r["symbol"]] = r["score"]
+    full = sorted(d for d, a in answers.items() if 1 in a and len(a) == EXTRA_RUNS + 1)
+    agree, shared = [], []
+    for d in full:
+        for a, b in itertools.combinations(answers[d].values(), 2):
+            common = sorted(set(a) & set(b))
+            agree.append(rank_corr([a[k] for k in common], [b[k] for k in common]))
+            best = [set(sorted(x, key=lambda k: -x[k])[:TOP]) for x in (a, b)]
+            shared.append(len(best[0] & best[1]))
+    avg = [{**r, "score": st.mean(a[r["symbol"]] for a in answers[r["day"]].values() if r["symbol"] in a)}
+           for r in rows if r["day"] in full]
+    days, missing = day_results(avg, daily, benchmark, dates, 1)
+    print(f"\nAgent averaged over {EXTRA_RUNS + 1} answers (side test): {len(days)} finished days, "
+          f"{len(full)} days with every answer, {missing} stock-days without prices")
+    if agree:
+        print(f"  {'two answers agree: rank correlation':36s} {st.mean(agree):+7.3f}   "
+              f"top {TOP} shared {st.mean(shared):.1f} of {TOP}")
+    _vs_main(days, main_days)
+
+
+def report_web(rows: list, daily: dict, benchmark: str, dates: list, main_days: list) -> None:
+    """The second agent: the same measures, the difference from the main agent on the same days,
+    and how its own added stocks did (open to close minus SPY, after COST_PCT)."""
+    if not rows:
+        return
+    setup = rows[-1]["setup"]
+    rows = [r for r in rows if r["setup"] == setup]
+    days, missing = day_results([r for r in rows if not r["added"]], daily, benchmark, dates, 1)
+    print(f"\nAgent + web search ({setup}, side test): {len(days)} finished days, "
+          f"{missing} stock-days without prices")
+    _vs_main(days, main_days)
     px = {s: {b.ts.date(): b for b in bars} for s, bars in daily.items()}
 
     def ret(sym, d):
@@ -668,6 +748,7 @@ async def report(cfg: Config, db: str) -> int:
     journal = Journal(db)
     journal.db.execute(SCHEMA)
     journal.db.execute(WEB_TABLE)
+    journal.db.execute(RUNS_TABLE)
     rows = journal.rows("SELECT * FROM forecast ORDER BY day, rank")
     web_rows = journal.rows("SELECT * FROM forecast_web ORDER BY day, rank")
     if not rows:
@@ -712,5 +793,6 @@ async def report(cfg: Config, db: str) -> int:
     report_rules(rows, journal.rows("SELECT day, symbol, metrics FROM scan WHERE day >= ?", (recorded[0],)),
                  daily, cfg.benchmark, dates, same_day)
     await report_versions(src, journal, same_day, daily, cfg.benchmark, sessions)
+    report_avg(rows, journal.rows("SELECT * FROM forecast_runs"), daily, cfg.benchmark, dates, same_day)
     report_web(web_rows, daily, cfg.benchmark, dates, same_day)
     return 0

@@ -249,6 +249,15 @@ the same days, and how its added stocks did against SPY. Its model is `WEB_MODEL
 `forward.py`. Every search it makes is kept in the `web_search` table: the query, and the
 title, URL and age of each result (the page text comes back encrypted and is not kept).
 
+An averaged agent (added on day 2): at the same moment, the main agent is asked the same
+question 2 more times. The extra answers go to the `forecast_runs` table (run 2 and 3; run 1 is
+the main answer in `forecast`), and only beside a saved main answer. The report averages each
+stock's score over the 3 answers and shows how much the answers agree, the averaged agent's
+rank correlation and top 5, and the difference from the main agent on the same days. Why: one
+answer is noisy. On Dec 4 2026, 4 answers to the same input agreed at a rank correlation of
+0.60 on average and shared only 2 of their top 5. Averaging 3 should make any real skill about
+17% stronger; it cannot create skill. Extra cost about $0.34 a day.
+
 On the development PC a Windows task named "OpenBell forward test" starts it on weekdays at
 14:45 Israel time and writes to `forward.log`. In PowerShell:
 `Disable-ScheduledTask "OpenBell forward test"` and `Enable-ScheduledTask "OpenBell forward test"`
