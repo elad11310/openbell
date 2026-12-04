@@ -218,9 +218,18 @@ proof of beating SPY.
 
 The report also shows how the same top 5 would have done with other entries and exits, fixed
 before day 1: A buys 15 minutes after the open, B buys only above the high of the first 15
-minutes (not in the last hour), C buys at the open with a stop 5% below entry. All sell at the
-close. Each is measured against SPY over the minutes it holds the stock, after costs. They are
-side measures and do not affect the verdict.
+minutes (not in the last hour), C buys at the open with a stop 5% below entry. D, added on day 2, buys in the pre-market at
+the first minute after the scores are saved (about 21 minutes before the open). All sell at
+the close. Each is measured against SPY over the minutes it holds the stock, after costs. They
+are side measures and do not affect the verdict.
+
+Costs: a trade at the official open or close is an auction, one price for everyone, so it
+crosses no bid/ask spread; each such trade is charged 0.02% (the test's 0.08% = 4 trades: buy
+the stock, sell SPY, and the reverse). A trade at any other minute (A, B and D buying, C's stop
+selling, and the SPY trade beside it) pays half the real quoted spread at that minute, from
+Alpaca's SIP quotes, never less than 0.02%. The spreads looked up are kept in the `spread`
+table of `forward.db`. On Dec 3 2026 half the spread of the top names was about 0.05-0.17% at
+9:45, against 0.0035% for SPY.
 
 On the development PC a Windows task named "OpenBell forward test" starts it on weekdays at
 14:45 Israel time and writes to `forward.log`. In PowerShell:

@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import statistics
 from datetime import datetime, timedelta, timezone
 from typing import AsyncIterator, Optional
 
@@ -41,6 +42,7 @@ log = logging.getLogger("openbell.alpaca")
 DATA_URL = "https://data.alpaca.markets/v2/stocks/bars"
 NEWS_URL = "https://data.alpaca.markets/v1beta1/news"
 LATEST_TRADES_URL = "https://data.alpaca.markets/v2/stocks/trades/latest"
+QUOTES_URL = "https://data.alpaca.markets/v2/stocks/quotes"
 ASSETS_URL = "https://paper-api.alpaca.markets/v2/assets"
 STREAM_URL = "wss://stream.data.alpaca.markets/v2/{feed}"   # {feed} -> "iex" or "sip"
 # Trade conditions that do not represent a regular, in-sequence last sale
@@ -115,6 +117,35 @@ class AlpacaData:
                 if not token:
                     return out
                 params["page_token"] = token
+
+    async def half_spread(self, symbol: str, minute: datetime) -> Optional[float]:
+        """Half the quoted bid/ask spread, in % of the mid price: the cost of crossing it once.
+
+        The median over the quotes inside that minute, else the last quote in the 30 minutes
+        before it; None when there is none. SIP quotes, whatever the configured feed."""
+        def pct(q):
+            return [(x["ap"] - x["bp"]) / (x["ap"] + x["bp"]) * 100
+                    for x in q if x.get("bp", 0) > 0 and x.get("ap", 0) > x["bp"]]
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        minute = minute.astimezone(timezone.utc)
+        windows = ((minute, minute + timedelta(minutes=1), "asc", 1000),
+                   (minute - timedelta(minutes=30), minute, "desc", 20))
+        async with httpx.AsyncClient(timeout=30, headers=self.headers) as c:
+            for start, end, sort, limit in windows:
+                params = {"symbols": symbol, "start": start.strftime(fmt), "end": end.strftime(fmt),
+                          "feed": "sip", "sort": sort, "limit": limit}
+                while True:
+                    r = await c.get(QUOTES_URL, params=params)
+                    if r.status_code != 429:
+                        break
+                    await asyncio.sleep(3)
+                if r.status_code in (401, 403):
+                    raise FatalFeedError(f"Alpaca rejected the request ({r.status_code}): {r.text[:200]}")
+                r.raise_for_status()
+                got = pct((r.json().get("quotes") or {}).get(symbol, []))
+                if got:
+                    return statistics.median(got) if sort == "asc" else got[0]
+        return None
 
     async def assets(self) -> list:
         """All active US equity listings (dicts with symbol, name, exchange, tradable, status)."""

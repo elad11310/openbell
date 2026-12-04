@@ -147,9 +147,11 @@ def test_day_results_use_open_to_close_minus_spy_and_costs():
     # S0 gains 0% on the first day, S1 1%, ... S9 9%; SPY gains 1%.
     daily = {f"S{i}": bars(f"S{i}", (100, 100 + i), (200, 200)) for i in range(10)}
     daily["SPY"] = bars("SPY", (100, 101), (102, 102), (103, 103))
+    made = days[0].isoformat() + "T14:08:00+00:00"
     rows = [{"day": days[0].isoformat(), "symbol": f"S{i}", "score": i * 10, "rank": 10 - i,
-             "gate": int(i >= 5)} for i in range(10)]
-    rows.append({"day": days[0].isoformat(), "symbol": "GONE", "score": 99, "rank": 11, "gate": 1})
+             "gate": int(i >= 5), "made_at": made} for i in range(10)]
+    rows.append({"day": days[0].isoformat(), "symbol": "GONE", "score": 99, "rank": 11, "gate": 1,
+                 "made_at": made})
     (d,), missing = F.day_results(rows, daily, "SPY", days, 1)
     assert missing == 1 and d["corr"] == pytest.approx(1)
     assert d["top_net"] == pytest.approx(7 - 1 - F.COST_PCT)          # S5..S9 average 7%
@@ -196,6 +198,58 @@ def test_entry_and_exit_versions():
     after = int((sess.close - sess.open).total_seconds() / 60)
     assert F.versions(sess, day, spy, calm + [minute(after, 50, 200, 50, 60)], spy_min)["C"] == v["main"]
     assert F.versions(sess, day, spy, [], spy_min) is None
+
+    # D buys at the first pre-market minute that starts after the scores were saved.
+    saved_at = sess.open - timedelta(minutes=21, seconds=20)
+    pre = [minute(-30, 90, 90, 90, 90), minute(-21, 95, 96, 94, 95), minute(-5, 99, 99, 98, 99)]
+    spy_pre = [minute(-30, 190, 190, 190, 190), minute(-21, 198, 198, 198, 198)]
+    v = F.versions(sess, day, spy, pre + calm, spy_pre + spy_min, saved_at)
+    assert v["D"] == pytest.approx((110 / 95 - 202 / 198) * 100 - cost)
+    assert v["main"] == pytest.approx(10 - 1 - cost)                   # the others are unchanged
+    assert F.versions(sess, day, spy, calm, spy_pre + spy_min, saved_at)["D"] is None
+    assert F.versions(sess, day, spy, pre + calm, spy_pre + spy_min)["D"] is None   # no save time
+
+
+def test_trades_away_from_the_open_and_close_pay_the_real_half_spread():
+    sess = MarketCalendar().current_or_next(datetime(2026, 11, 10, 5, tzinfo=UTC))
+
+    def minute(i, o, h, low, c):
+        return Bar("X", sess.open + timedelta(minutes=i), o, h, low, c, 1e3)
+    day, spy = Bar("X", sess.open, 100, 120, 90, 110, 1e6), Bar("SPY", sess.open, 200, 210, 200, 202, 1e6)
+    spy_min = [minute(0, 200, 200, 200, 200), minute(15, 201, 201, 201, 201), minute(40, 201, 201, 201, 201.5)]
+    calm = [minute(0, 100, 104, 99, 102), minute(15, 103, 103.5, 102, 103)]
+    asked = []
+
+    def half(which, ts):                     # wide stock spread; SPY's is below the floor
+        asked.append((which, ts - sess.open))
+        return 0.1 if which == "stock" else 0.005
+    plain = F.versions(sess, day, spy, calm, spy_min)
+    real = F.versions(sess, day, spy, calm, spy_min, cost=half)
+    leg = F.LEG_PCT
+    # Auction trades keep LEG_PCT, so main and an unstopped C do not change.
+    assert real["main"] == plain["main"] and real["C"] == plain["C"] and real["B"] == 0
+    # A buys at 9:45: the stock pays 0.1 instead of LEG_PCT, SPY's sale pays the floor.
+    assert real["A"] == pytest.approx(plain["A"] - (0.1 - leg))
+    assert set(asked) == {("stock", timedelta(minutes=15)), ("spy", timedelta(minutes=15))}
+    # A stop sells the stock mid-day at the real spread.
+    stopped = calm + [minute(40, 97, 97, 94, 96)]
+    assert (F.versions(sess, day, spy, stopped, spy_min, cost=half)["C"]
+            == pytest.approx(F.versions(sess, day, spy, stopped, spy_min)["C"] - (0.1 - leg)))
+
+
+def test_spreads_are_looked_up_once_and_kept(tmp_path):
+    class Quotes:
+        calls = 0
+
+        async def half_spread(self, symbol, minute):
+            Quotes.calls += 1
+            return None if symbol == "THIN" else 0.07
+    j = Journal(str(tmp_path / "f.db"))
+    t = datetime(2026, 12, 3, 14, 45, tzinfo=UTC)
+    want = {("X", t), ("THIN", t)}
+    assert asyncio.run(F.spreads(Quotes(), j, want)) == {("X", t): 0.07, ("THIN", t): None}
+    assert asyncio.run(F.spreads(Quotes(), j, want)) == {("X", t): 0.07, ("THIN", t): None}
+    assert Quotes.calls == 2
 
 
 def test_statistics_and_verdict():
