@@ -24,8 +24,11 @@ UTC = timezone.utc
 
 
 class FakeAnthropic:
-    """Approves all but HOTA at the gate; scores tickers in alphabetical order, 50 upwards."""
+    """Approves all but HOTA at the gate; scores tickers in alphabetical order, 50 upwards.
+    The web agent (stream) pauses once, then scores in reverse order and adds DULLA."""
     fail_scores = 0                                  # how many scoring replies to cut off
+    fail_web = False
+    web_requests: list = []
 
     def __init__(self, **kw):
         self.messages = self
@@ -47,6 +50,30 @@ class FakeAnthropic:
                                for r in rows]}
         return SimpleNamespace(stop_reason=stop, content=[SimpleNamespace(type="text", text=json.dumps(d))])
 
+    def stream(self, **kw):
+        FakeAnthropic.web_requests.append(kw)
+        usage = SimpleNamespace(input_tokens=1000, output_tokens=100, cache_read_input_tokens=0,
+                                server_tool_use=SimpleNamespace(web_search_requests=2))
+        if len(kw["messages"]) == 1:                 # a long search turn stops part way first
+            msg = SimpleNamespace(stop_reason="pause_turn", usage=usage,
+                                  content=[SimpleNamespace(type="server_tool_use")])
+        else:
+            rows = json.loads(kw["messages"][0]["content"])["stocks"]
+            d = {"scores": [{"ticker": r["ticker"], "score": 100 - i, "reason": "web"} for i, r in enumerate(rows)],
+                 "extra": [{"ticker": t, "reason": "news"} for t in ("DULLA", "HOTA", "FAKE")]}
+            msg = SimpleNamespace(stop_reason="max_tokens" if FakeAnthropic.fail_web else "end_turn", usage=usage,
+                                  content=[SimpleNamespace(type="text", text="Searching."),
+                                           SimpleNamespace(type="web_search_tool_result"),
+                                           SimpleNamespace(type="text", text=json.dumps(d))])
+
+        class Stream:
+            def __enter__(self):
+                return SimpleNamespace(get_final_message=lambda: msg)
+
+            def __exit__(self, *a):
+                return False
+        return Stream()
+
 
 @pytest.fixture
 def morning(tmp_path, monkeypatch):
@@ -58,6 +85,8 @@ def morning(tmp_path, monkeypatch):
     monkeypatch.setattr(R, "AlpacaData", lambda *a: StubData(market(sess)))
     monkeypatch.setattr(R, "Finnhub", lambda *a: StubFinnhub())
     monkeypatch.setattr(FakeAnthropic, "fail_scores", 0)
+    monkeypatch.setattr(FakeAnthropic, "fail_web", False)
+    monkeypatch.setattr(FakeAnthropic, "web_requests", [])
     cfg = Config()
     cfg.db_path = str(tmp_path / "live.db")
 
@@ -87,6 +116,46 @@ def test_record_saves_scores_and_gate_once_and_leaves_the_live_database_alone(mo
     assert not (tmp_path / "live.db").exists()
 
 
+def web_saved(db):
+    j = Journal(db)
+    j.db.execute(F.WEB_TABLE)
+    return {r["symbol"]: r for r in j.rows("SELECT * FROM forecast_web")}
+
+
+def test_web_agent_is_recorded_beside_the_main_test(morning):
+    sess, cfg, db, _ = morning
+    assert asyncio.run(F.record(cfg, db)) == 0
+    main, web = saved(db), web_saved(db)
+    assert main["HOTA"]["score"] == 50                 # the main test is untouched
+    assert set(web) == {"HOT" + x for x in "ABCDEF"} | {"DULLA"}
+    assert web["HOTA"]["score"] == 100 and web["HOTF"]["score"] == 95 and web["HOTA"]["added"] == 0
+    assert web["HOTA"]["gate"] == 0 and web["HOTF"]["rank"] == 1
+    assert web["DULLA"]["added"] == 1 and web["DULLA"]["score"] is None and web["DULLA"]["reason"] == "news"
+    assert web["HOTA"]["setup"] == F.setup_id(cfg, web=True) != F.setup_id(cfg)
+    first, resumed = FakeAnthropic.web_requests
+    assert first["tools"][0]["max_uses"] == F.WEB_SEARCHES and first["model"] == F.WEB_MODEL
+    assert resumed["messages"][1]["role"] == "assistant"            # the paused turn sent back
+    user = json.loads(first["messages"][0]["content"])
+    assert "DULLA" in user["allowed_extra"] and "HOTA" not in user["allowed_extra"]
+
+
+def test_a_failing_web_agent_does_not_touch_the_main_test(morning):
+    sess, cfg, db, at = morning
+    FakeAnthropic.fail_web = True
+    assert asyncio.run(F.record(cfg, db)) == 0
+    assert len(saved(db)) == 6 and web_saved(db) == {}
+    assert len(FakeAnthropic.web_requests) == 4      # asked twice, each pausing once
+
+
+def test_parse_web_keeps_only_new_allowed_extras():
+    names = ["A", "B"]
+    reply = {"scores": [{"ticker": t, "score": 1, "reason": ""} for t in names],
+             "extra": [{"ticker": t, "reason": t} for t in ("A", "X", "X", "Y", "NOPE", "Z", "V", "W", "U")]}
+    scores, extra = F.parse_web(json.dumps(reply), names, {"X", "Y", "Z", "V", "W", "U"})
+    assert len(scores) == 2 and list(extra) == ["X", "Y", "Z", "V", "W"]
+    assert F.web_tool("claude-haiku-5-5")["type"] == "web_search_20250305"
+
+
 def test_record_refuses_anything_after_the_open(morning):
     sess, cfg, db, at = morning
     at(sess.open)
@@ -111,8 +180,10 @@ def test_scoring_is_tried_twice(morning):
     _, cfg, db, _ = morning
     FakeAnthropic.fail_scores = 2
     assert asyncio.run(F.record(cfg, db)) == 1 and saved(db) == {}
+    assert len(web_saved(db)) == 7                    # the web agent was saved all the same
     FakeAnthropic.fail_scores = 1
     assert asyncio.run(F.record(cfg, db)) == 0 and len(saved(db)) == 6
+    assert len(FakeAnthropic.web_requests) == 2       # and not asked again
 
 
 def test_parse_scores_clamps_drops_unknown_and_refuses_gaps():
@@ -286,3 +357,8 @@ def test_report_reads_saved_scores_and_prices(morning, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Entry/exit versions" in out and "3 stock-days without minute prices" in out
     assert "Sessions missed: 0" in out and "1 finished days, 0 stock-days" in out and "Day 1 of 120" in out
+    # The web agent: same measures, its difference from the main agent, and its own pick DULLA,
+    # which made +1% open to close like SPY: 0 minus costs.
+    assert "Agent + web search" in out and "minus the main agent, same days" in out
+    line = next(x for x in out.splitlines() if "its own added stocks minus SPY" in x)
+    assert f"{-F.COST_PCT:+.3f}%" in line and "1 stocks" in line

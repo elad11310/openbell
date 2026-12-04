@@ -231,6 +231,14 @@ Alpaca's SIP quotes, never less than 0.02%. The spreads looked up are kept in th
 table of `forward.db`. On Dec 3 2026 half the spread of the top names was about 0.05-0.17% at
 9:45, against 0.0035% for SPY.
 
+A second agent ("agent + web", added on day 2) runs at the same time on the same 100
+candidates. It has the same scoring prompt plus Claude's web search tool (at most 10 searches),
+and may add up to 5 stocks of its own from the liquid universe. It is saved separately
+(`forecast_web` table, its own setup id), and a failure or a late answer never touches the main
+test. The report shows its rank correlation and top 5, the difference from the main agent on
+the same days, and how its added stocks did against SPY. Its model is `WEB_MODEL` in
+`forward.py`.
+
 On the development PC a Windows task named "OpenBell forward test" starts it on weekdays at
 14:45 Israel time and writes to `forward.log`. In PowerShell:
 `Disable-ScheduledTask "OpenBell forward test"` and `Enable-ScheduledTask "OpenBell forward test"`
