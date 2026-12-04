@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS universe (symbol TEXT PRIMARY KEY, price REAL, dollar
 CREATE TABLE IF NOT EXISTS scan (
     day TEXT, symbol TEXT, rank INTEGER, kind TEXT, score REAL, metrics TEXT, headlines TEXT,
     profitable INTEGER, earnings_in_days INTEGER, decision TEXT, reason TEXT, source TEXT,
-    picked INTEGER, ret_1d REAL, ret_5d REAL, PRIMARY KEY (day, symbol));
+    picked INTEGER, ret_1d REAL, ret_5d REAL, earnings_timing TEXT, PRIMARY KEY (day, symbol));
 """
 
 
@@ -71,6 +71,8 @@ class Journal:
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(days)")}
         if "watchlist" not in cols:
             self.db.execute("ALTER TABLE days ADD COLUMN watchlist TEXT")
+        if "earnings_timing" not in {r["name"] for r in self.db.execute("PRAGMA table_info(scan)")}:
+            self.db.execute("ALTER TABLE scan ADD COLUMN earnings_timing TEXT")
         self.db.commit()
 
     # --- account / positions (state that must survive a restart) ---
@@ -175,10 +177,11 @@ class Journal:
         self.db.execute("DELETE FROM scan WHERE day=?", (day,))
         self.db.executemany(
             "INSERT INTO scan(day,symbol,rank,kind,score,metrics,headlines,profitable,"
-            "earnings_in_days,decision,reason,source,picked) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "earnings_in_days,decision,reason,source,picked,earnings_timing) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(day, c.symbol, c.rank, c.kind, c.score, json.dumps(c.metrics), json.dumps(c.headlines),
               None if c.profitable is None else int(c.profitable), c.earnings_in_days,
-              c.decision, c.reason, source, int(c.picked)) for c in candidates])
+              c.decision, c.reason, source, int(c.picked), c.earnings_timing) for c in candidates])
         self.db.commit()
 
     def update_scan_outcomes(self, daily: dict) -> None:

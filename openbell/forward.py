@@ -606,6 +606,52 @@ def report_web(rows: list, daily: dict, benchmark: str, dates: list, main_days: 
         print(f"  its own added stocks: none finished yet ({n} named)")
 
 
+# Yardsticks: one-line rules that pick from the same candidates with the numbers the scanner
+# saved that morning (the `scan` table), so the agent is judged against simple picks, not
+# only against SPY. Value from (metrics, forecast row); higher is picked first; None = left out.
+RULES = {
+    "scanner's own order": lambda m, r: -r["rank"],
+    "biggest gap up": lambda m, r: m.get("gap_pct"),
+    "smallest gap (or gap down)": lambda m, r: None if m.get("gap_pct") is None else -m["gap_pct"],
+    "most pre-market volume": lambda m, r: m.get("premarket_vol_pct_of_day"),
+    "most volume yesterday": lambda m, r: m.get("rvol"),
+    "strongest over 3 months": lambda m, r: m.get("rs_3m_pct"),
+    "weakest over 5 days": lambda m, r: None if m.get("ret_5d_pct") is None else -m["ret_5d_pct"],
+}
+
+
+def report_rules(rows: list, scan: list, daily: dict, benchmark: str, dates: list, main_days: list) -> None:
+    """Each rule in RULES on the main test's candidates and finished days: its rank correlation,
+    its top TOP minus SPY after COST_PCT, and the main agent minus the rule on the same days."""
+    if not main_days:
+        return
+    metrics = {(s["day"], s["symbol"]): json.loads(s["metrics"] or "{}") for s in scan}
+    main = {d["day"]: d for d in main_days}
+    print(f"\nSimple rules on the same candidates (yardsticks, not in the verdict): {len(main_days)} days")
+    print(f"  {'':28s} {'rank corr':>9s}  {'top ' + str(TOP) + ' minus SPY':>16s}  "
+          f"{'agent minus the rule':>20s}")
+    every = [d["list_vs_spy"] - COST_PCT for d in main_days]
+    gain = [d["top_vs_list"] for d in main_days]
+    print(f"  {'any ' + str(TOP) + ' (all candidates)':28s} {'':9s}  {st.mean(every):+8.3f}% {t_text(every, 0)}  "
+          f"{st.mean(gain):+12.3f}% {t_text(gain, 0)}")
+    for name, rule in RULES.items():
+        scored = []
+        for r in rows:
+            m = metrics.get((r["day"], r["symbol"]))
+            v = None if m is None else rule(m, r)
+            if v is not None:
+                scored.append({**r, "score": v})
+        days = [d for d in day_results(scored, daily, benchmark, dates, 1)[0] if d["day"] in main]
+        if not days:
+            print(f"  {name:28s} no day with enough numbers")
+            continue
+        corr, net = [d["corr"] for d in days], [d["top_net"] for d in days]
+        diff = [main[d["day"]]["top_net"] - d["top_net"] for d in days]
+        print(f"  {name:28s} {st.mean(corr):+9.3f}  {st.mean(net):+8.3f}% {t_text(net, 0)}  "
+              f"{st.mean(diff):+12.3f}% {t_text(diff, 0)}")
+    print(f"  With {len(RULES) + 1} rules, one will look good by luck: trust only a large, steady difference.")
+
+
 def verdict(days: list) -> str:
     """The pass test on same-day results, fixed in advance and judged on the first TEST_DAYS."""
     if len(days) < TEST_DAYS:
@@ -663,6 +709,8 @@ async def report(cfg: Config, db: str) -> int:
         if hold == 1:
             print("  " + verdict(days))
             same_day = days
+    report_rules(rows, journal.rows("SELECT day, symbol, metrics FROM scan WHERE day >= ?", (recorded[0],)),
+                 daily, cfg.benchmark, dates, same_day)
     await report_versions(src, journal, same_day, daily, cfg.benchmark, sessions)
     report_web(web_rows, daily, cfg.benchmark, dates, same_day)
     return 0

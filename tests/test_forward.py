@@ -118,6 +118,10 @@ def test_record_saves_scores_and_gate_once_and_leaves_the_live_database_alone(mo
     assert rows["HOTA"]["score"] == 50 and rows["HOTF"]["score"] == 55
     assert rows["HOTA"]["gate"] == 0 and rows["HOTB"]["gate"] == 1
     assert rows["HOTF"]["rank"] == 1 and rows["HOTF"]["made_at"] < sess.open.isoformat()
+    # The numbers every candidate was scored on are kept too, for the simple rules.
+    scan = {r["symbol"]: r for r in Journal(db).rows("SELECT * FROM scan")}
+    assert set(scan) == set(rows) and "gap_pct" in json.loads(scan["HOTA"]["metrics"])
+    assert "earnings_timing" in scan["HOTA"].keys()
     assert asyncio.run(F.record(cfg, db)) == 0         # a second run the same day changes nothing
     assert saved(db) == rows
     assert not (tmp_path / "live.db").exists()
@@ -248,6 +252,30 @@ def test_day_results_use_open_to_close_minus_spy_and_costs():
     assert F.day_results(rows, daily, "SPY", days, 4) == ([], 0)      # window not over yet
 
 
+def test_simple_rules_pick_from_the_same_candidates_with_the_morning_numbers(capsys):
+    days = [s.day for s in MarketCalendar().sessions_between("2026-11-09", "2026-11-11")]
+    day = days[0].isoformat()
+    ts = datetime(days[0].year, days[0].month, days[0].day, 5, tzinfo=UTC)
+    # S0 gains 0% open to close, ... S9 9%; SPY 1%. The agent orders them backwards.
+    daily = {f"S{i}": [Bar(f"S{i}", ts, 100, 100 + i, 100, 100 + i, 1e6)] for i in range(10)}
+    daily["SPY"] = [Bar("SPY", ts, 100, 101, 100, 101, 1e6)]
+    rows = [{"day": day, "symbol": f"S{i}", "score": 90 - 10 * i, "rank": 10 - i, "gate": 1,
+             "made_at": day + "T14:08:00+00:00"} for i in range(10)]
+    # The gap matches the day's return; no volume numbers were saved.
+    scan = [{"day": day, "symbol": f"S{i}", "metrics": json.dumps({"gap_pct": i, "rvol": None})}
+            for i in range(10)]
+    main, _ = F.day_results(rows, daily, "SPY", days, 1)
+    assert main[0]["top_net"] == pytest.approx(2 - 1 - F.COST_PCT)       # S0..S4 average 2%
+    F.report_rules(rows, scan, daily, "SPY", days, main)
+    out = {x.strip().split("  ")[0]: x for x in capsys.readouterr().out.splitlines()}
+    best = f"{7 - 1 - F.COST_PCT:+.3f}%"                                  # S5..S9 average 7%
+    assert best in out["biggest gap up"] and "-5.000%" in out["biggest gap up"]
+    assert best in out["scanner's own order"]
+    assert "+0.000%" in out["smallest gap (or gap down)"]                 # the agent's own picks
+    assert f"{4.5 - 1 - F.COST_PCT:+.3f}%" in out[f"any {F.TOP} (all candidates)"]
+    assert "no day with enough numbers" in out["most volume yesterday"]
+
+
 def test_entry_and_exit_versions():
     sess = MarketCalendar().current_or_next(datetime(2026, 11, 10, 5, tzinfo=UTC))
     cost = F.COST_PCT
@@ -370,6 +398,7 @@ def test_report_reads_saved_scores_and_prices(morning, monkeypatch, capsys):
     assert asyncio.run(F.report(cfg, db)) == 0
     out = capsys.readouterr().out
     assert "Entry/exit versions" in out and "3 stock-days without minute prices" in out
+    assert "Simple rules on the same candidates" in out and "biggest gap up" in out
     assert "Sessions missed: 0" in out and "1 finished days, 0 stock-days" in out and "Day 1 of 120" in out
     # The web agent: same measures, its difference from the main agent, and its own pick DULLA,
     # which made +1% open to close like SPY: 0 minus costs.

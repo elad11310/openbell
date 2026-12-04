@@ -223,6 +223,15 @@ the first minute after the scores are saved (about 21 minutes before the open). 
 the close. Each is measured against SPY over the minutes it holds the stock, after costs. They
 are side measures and do not affect the verdict.
 
+Beating SPY alone does not show the agent is useful: the scanner's list may beat SPY whatever
+the order. So the report also runs simple one-line rules on the same candidates and days, using
+the numbers the scanner saved that morning in the `scan` table (gap, pre-market volume,
+yesterday's volume, 3-month strength, 5-day move, the scanner's own order; plus "any 5", the
+average of all candidates). For each it shows the rank correlation, its top 5 minus SPY after
+costs, and the agent minus the rule on the same days. If a rule does as well as the agent, the
+agent adds nothing. With 8 rules one will look good by luck, so only a large, steady
+difference counts. Side measures, not in the verdict.
+
 Costs: a trade at the official open or close is an auction, one price for everyone, so it
 crosses no bid/ask spread; each such trade is charged 0.02% (the test's 0.08% = 4 trades: buy
 the stock, sell SPY, and the reverse). A trade at any other minute (A, B and D buying, C's stop
