@@ -55,8 +55,15 @@ class FakeAnthropic:
         usage = SimpleNamespace(input_tokens=1000, output_tokens=100, cache_read_input_tokens=0,
                                 server_tool_use=SimpleNamespace(web_search_requests=2))
         if len(kw["messages"]) == 1:                 # a long search turn stops part way first
-            msg = SimpleNamespace(stop_reason="pause_turn", usage=usage,
-                                  content=[SimpleNamespace(type="server_tool_use")])
+            msg = SimpleNamespace(stop_reason="pause_turn", usage=usage, content=[
+                SimpleNamespace(type="server_tool_use", name="web_search", id="s1", input={"query": "market today"}),
+                SimpleNamespace(type="web_search_tool_result", tool_use_id="s1", content=[
+                    SimpleNamespace(type="web_search_result", title="Futures fall", url="https://a.example/1",
+                                    page_age="1 hour ago", encrypted_content="zz")]),
+                SimpleNamespace(type="server_tool_use", name="web_search", id="s2", input={"query": "HOTA news"}),
+                SimpleNamespace(type="web_search_tool_result", tool_use_id="s2",
+                                content=SimpleNamespace(type="web_search_tool_result_error",
+                                                        error_code="too_many_requests"))])
         else:
             rows = json.loads(kw["messages"][0]["content"])["stocks"]
             d = {"scores": [{"ticker": r["ticker"], "score": 100 - i, "reason": "web"} for i, r in enumerate(rows)],
@@ -137,6 +144,13 @@ def test_web_agent_is_recorded_beside_the_main_test(morning):
     assert resumed["messages"][1]["role"] == "assistant"            # the paused turn sent back
     user = json.loads(first["messages"][0]["content"])
     assert "DULLA" in user["allowed_extra"] and "HOTA" not in user["allowed_extra"]
+    j = Journal(db)
+    found = j.rows("SELECT * FROM web_search ORDER BY n")
+    assert [(r["n"], r["query"]) for r in found] == [(1, "market today"), (2, "HOTA news")]
+    assert json.loads(found[0]["results"]) == [{"title": "Futures fall", "url": "https://a.example/1",
+                                                "age": "1 hour ago"}]
+    assert json.loads(found[1]["results"]) == {"error": "too_many_requests"}
+    assert found[0]["setup"] == F.setup_id(cfg, web=True)
 
 
 def test_a_failing_web_agent_does_not_touch_the_main_test(morning):

@@ -77,6 +77,10 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS forecast (
 WEB_TABLE = """CREATE TABLE IF NOT EXISTS forecast_web (
     day TEXT, symbol TEXT, made_at TEXT, setup TEXT, rank INTEGER, score INTEGER, reason TEXT,
     gate INTEGER, added INTEGER, PRIMARY KEY (day, symbol))"""
+# What the second agent searched for and found: one row per search. results is a JSON list of
+# {title, url, age}, or {"error": code}. The page text comes back encrypted, so it is not kept.
+SEARCH_TABLE = """CREATE TABLE IF NOT EXISTS web_search (
+    day TEXT, setup TEXT, n INTEGER, query TEXT, results TEXT, PRIMARY KEY (day, n))"""
 
 SCORE_SYSTEM = """You take part in a forecasting test on US stocks. No trades are made. Order the \
 stocks in the list by how well you expect each to do against the S&P 500 (SPY) from today's \
@@ -172,6 +176,24 @@ def web_tool(model: str) -> dict:
     return {"type": kind, "name": "web_search", "max_uses": WEB_SEARCHES}
 
 
+def searches(blocks: list) -> list:
+    """[{query, results}] in the order made, from a reply's content blocks."""
+    found = {getattr(b, "tool_use_id", None): getattr(b, "content", None)
+             for b in blocks if getattr(b, "type", "") == "web_search_tool_result"}
+    out = []
+    for b in blocks:
+        if getattr(b, "type", "") != "server_tool_use" or getattr(b, "name", "") != "web_search":
+            continue
+        got = found.get(b.id)
+        if isinstance(got, list):
+            results = [{"title": getattr(x, "title", None), "url": getattr(x, "url", None),
+                        "age": getattr(x, "page_age", None)} for x in got]
+        else:
+            results = {"error": getattr(got, "error_code", "no result")}
+        out.append({"query": (getattr(b, "input", None) or {}).get("query", ""), "results": results})
+    return out
+
+
 def final_text(r) -> str:
     """The answer after the last search: earlier text blocks are the model talking between
     searches. Raises like agent.reply_text when the reply did not finish."""
@@ -237,6 +259,7 @@ class ForwardAgent(Agent):
             # A long search turn stops part way; sending it back lets the server carry on.
             said += r.content
             req["messages"] = [req["messages"][0], {"role": "assistant", "content": said}]
+        usage["log"] = searches(said + list(r.content))
         text = None
         try:
             text = final_text(r)
@@ -260,6 +283,7 @@ async def record(cfg: Config, db: str, dry_run: bool = False) -> int:
         return 2
     live.journal.db.execute(SCHEMA)
     live.journal.db.execute(WEB_TABLE)
+    live.journal.db.execute(SEARCH_TABLE)
     sess = live.cal.current_or_next(runner.utcnow())
     day = sess.day.isoformat()
     if not dry_run:
@@ -339,6 +363,8 @@ async def _record_web(cfg: Config, live, agent: ForwardAgent, sess: Session, dry
             print(f"  {c.symbol:5s} {scores[c.symbol][0]:3d}  {scores[c.symbol][1]}")
     for sym, why in extra.items():
         print(f"  {sym:5s} added  {why}")
+    for x in usage["log"]:
+        print(f"  searched: {x['query']}")
     if dry_run:
         print(f"Dry run: agent + web scored {len(scores)} and added {len(extra)}, nothing saved. "
               f"Setup {setup_id(cfg, web=True)}")
@@ -354,7 +380,11 @@ async def _record_web(cfg: Config, live, agent: ForwardAgent, sess: Session, dry
                        for x in agent.candidates if x.symbol in scores]
                       + [(day, sym, now.isoformat(), setup, None, None, why, None, 1)
                          for sym, why in extra.items()])
-    print(f"{day}: agent + web saved: {len(scores)} scores, {len(extra)} added.")
+        c.executemany("INSERT INTO web_search VALUES(?,?,?,?,?)",
+                      [(day, setup, i + 1, x["query"], json.dumps(x["results"]))
+                       for i, x in enumerate(usage["log"])])
+    print(f"{day}: agent + web saved: {len(scores)} scores, {len(extra)} added, "
+          f"{len(usage['log'])} searches.")
 
 
 # ---------------------------------------------------------------- results

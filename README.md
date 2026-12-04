@@ -237,7 +237,8 @@ and may add up to 5 stocks of its own from the liquid universe. It is saved sepa
 (`forecast_web` table, its own setup id), and a failure or a late answer never touches the main
 test. The report shows its rank correlation and top 5, the difference from the main agent on
 the same days, and how its added stocks did against SPY. Its model is `WEB_MODEL` in
-`forward.py`.
+`forward.py`. Every search it makes is kept in the `web_search` table: the query, and the
+title, URL and age of each result (the page text comes back encrypted and is not kept).
 
 On the development PC a Windows task named "OpenBell forward test" starts it on weekdays at
 14:45 Israel time and writes to `forward.log`. In PowerShell:
