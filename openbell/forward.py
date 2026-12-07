@@ -22,7 +22,11 @@ import hashlib
 import itertools
 import json
 import logging
+import os
+import shutil
 import statistics as st
+import subprocess
+import tempfile
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -66,6 +70,14 @@ WEB_MIN_SEARCHES = 3     # asked for at least this many (the first dry run made 
 WEB_EXTRA = 5            # most stocks it may add from outside the candidates
 WEB_MAX_TOKENS = 32000   # streamed, so above the plain-call limit
 WEB_PAUSES = 5           # most times a paused search turn is resumed
+
+# How the agents are asked. "subscription": `claude -p` (Claude Code without a screen) on the
+# user's Claude plan, with the API key removed from its environment so the plan is used; the
+# login comes from CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`) or from `claude /login`. "api":
+# the Messages API with ANTHROPIC_API_KEY, billed per token. Part of setup_id: answers through the
+# two never mix. A failed call is a missed day; it never falls back to the other one.
+TRANSPORT = "subscription"
+CLI_TIMEOUT = 600        # seconds for one `claude -p` call
 
 # The averaged agent, added on day 2: the main agent asked EXTRA_RUNS more times on the same
 # input at the same moment. The report averages each stock's score over all the answers, because
@@ -146,11 +158,14 @@ def setup_id(cfg: Config, web: bool = False) -> str:
     """Names everything that shapes a forecast, so results of different setups never mix."""
     swing = asdict(cfg.swing)
     swing.pop("enabled")                 # the scan ignores it
+    # Claude Code adds its own tools and framing, so its answers are a setup of their own.
+    sub = ["subscription"] if TRANSPORT == "subscription" else []
+    tag = "sub-" if sub else ""
     if not web:
-        parts = json.dumps([SCORE_SYSTEM, asdict(cfg.scanner), swing], sort_keys=True)
-        return f"{cfg.agent.model}/{cfg.agent.effort}/{hashlib.sha256(parts.encode()).hexdigest()[:8]}"
-    parts = json.dumps([WEB_SYSTEM, asdict(cfg.scanner), swing, WEB_SEARCHES, WEB_EXTRA], sort_keys=True)
-    return f"{WEB_MODEL}/{cfg.agent.effort}/web-{hashlib.sha256(parts.encode()).hexdigest()[:8]}"
+        parts = json.dumps([SCORE_SYSTEM, asdict(cfg.scanner), swing] + sub, sort_keys=True)
+        return f"{cfg.agent.model}/{cfg.agent.effort}/{tag}{hashlib.sha256(parts.encode()).hexdigest()[:8]}"
+    parts = json.dumps([WEB_SYSTEM, asdict(cfg.scanner), swing, WEB_SEARCHES, WEB_EXTRA] + sub, sort_keys=True)
+    return f"{WEB_MODEL}/{cfg.agent.effort}/{tag}web-{hashlib.sha256(parts.encode()).hexdigest()[:8]}"
 
 
 def parse_scores(text: str, symbols: list) -> dict:
@@ -215,10 +230,94 @@ def final_text(r) -> str:
     return "".join(b.text for b in blocks[last + 1:] if b.type == "text")
 
 
+def claude_cli(system: str, user: str, schema: Optional[dict], model: str, effort: str,
+               tools: str = "") -> tuple:
+    """Blocking call through `claude -p` on the Claude plan: (answer, stream events). The answer
+    is the structured output for a schema, else the reply text. `system` replaces Claude Code's
+    own prompt, only `tools` are offered, and it runs in an empty folder without settings,
+    MCP servers or ANTHROPIC_API_KEY. Raises ValueError without an answer."""
+    exe = shutil.which("claude")
+    if not exe:
+        raise ValueError("claude (Claude Code) is not installed or not on PATH")
+    cmd = [exe, "-p", "--model", model, "--effort", effort, "--system-prompt", system,
+           "--output-format", "stream-json", "--verbose", "--tools", tools, "--strict-mcp-config",
+           "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands"]
+    if schema is not None:
+        cmd += ["--json-schema", json.dumps(schema)]
+    if tools:
+        cmd += ["--allowedTools", tools]
+    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    with tempfile.TemporaryDirectory(prefix="openbell_") as empty:
+        p = subprocess.run(cmd, input=user, capture_output=True, text=True, encoding="utf-8",
+                           cwd=empty, env=env, timeout=CLI_TIMEOUT)
+    events = []
+    for line in (p.stdout or "").splitlines():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            pass
+    end = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    key = "result" if schema is None else "structured_output"
+    if not end or end.get("is_error") or end.get(key) is None:
+        why = (end or {}).get("result") or (p.stderr or "")[-300:] or "no result"
+        raise ValueError(f"claude -p gave no answer (exit {p.returncode}): {why}")
+    return end[key], events
+
+
+def cli_searches(events: list) -> list:
+    """[{query, results}] like `searches`, from `claude -p` stream events."""
+    asked, found = [], {}
+    for e in events:
+        content = (e.get("message") or {}).get("content")
+        for b in content if isinstance(content, list) else []:
+            if b.get("type") == "tool_use" and b.get("name") == "WebSearch":
+                asked.append((b.get("id"), (b.get("input") or {}).get("query", "")))
+            elif b.get("type") == "tool_result":
+                found[b.get("tool_use_id")] = b.get("content")
+    out = []
+    for i, query in asked:
+        got = found.get(i)
+        if isinstance(got, list):            # content blocks: join their text
+            got = "".join(x.get("text", "") for x in got if isinstance(x, dict))
+        results: object = {"error": "no result"}
+        if isinstance(got, str):
+            start = got.find("Links: [")
+            try:
+                links, _ = json.JSONDecoder().raw_decode(got[start + 7:]) if start >= 0 else (None, 0)
+                results = [{"title": x.get("title"), "url": x.get("url"), "age": None} for x in links]
+            except (ValueError, AttributeError, TypeError):
+                results = {"error": got[:200]}
+        out.append({"query": query, "results": results})
+    return out
+
+
+def cli_usage(events: list) -> dict:
+    """The usage dict of score_web, from the final stream event (all models it used)."""
+    end = next((e for e in reversed(events) if e.get("type") == "result"), {})
+    used = (end.get("modelUsage") or {}).values()
+    return {"input": sum(u.get("inputTokens", 0) + u.get("cacheCreationInputTokens", 0) for u in used),
+            "cache_read": sum(u.get("cacheReadInputTokens", 0) for u in used),
+            "output": sum(u.get("outputTokens", 0) for u in used),
+            "searches": 0, "calls": end.get("num_turns", 0)}
+
+
 class ForwardAgent(Agent):
     """The live agent, plus the scoring call. Keeps what the gate was shown and answered."""
     candidates: list = []
     gate: dict = {}
+
+    @property
+    def active(self) -> bool:
+        if TRANSPORT == "api":
+            return self.client is not None
+        return self.cfg.agent.enabled and shutil.which("claude") is not None
+
+    def _ask(self, system: str, user: str, schema: Optional[dict] = None) -> str:
+        """Every plain call (the gate and the scores) goes through TRANSPORT."""
+        if TRANSPORT == "api":
+            return super()._ask(system, user, schema)
+        answer, _ = claude_cli(system, user, schema, self.cfg.agent.model, self.cfg.agent.effort)
+        return answer if schema is None else json.dumps(answer)
 
     def select(self, candidates: list):
         decisions = super().select(candidates)
@@ -256,6 +355,20 @@ class ForwardAgent(Agent):
         user = json.dumps({"now_new_york": now.astimezone(NY).strftime("%Y-%m-%d %H:%M"),
                            "stocks": self.rows(candidates),
                            "allowed_extra": sorted(set(allowed) - set(names))}, default=str)
+        if TRANSPORT == "subscription":
+            text = None
+            try:
+                answer, events = claude_cli(WEB_SYSTEM, user, WEB_SCHEMA, model, self.cfg.agent.effort,
+                                            tools="WebSearch")
+                usage = cli_usage(events)
+                usage["log"] = cli_searches(events)
+                usage["searches"] = len(usage["log"])
+                text = json.dumps(answer)
+                return (*parse_web(text, names, set(allowed)), usage)
+            except Exception as e:
+                log.warning("agent forecast_web failed (%s: %s); reply starts: %r", type(e).__name__, e,
+                            (text or "")[:300])
+                raise
         req = build_request(self.cfg, WEB_SYSTEM, user, WEB_SCHEMA)
         req.update(model=model, max_tokens=WEB_MAX_TOKENS, tools=[web_tool(model)])
         usage = {"input": 0, "cache_read": 0, "output": 0, "searches": 0, "calls": 0}
@@ -294,7 +407,8 @@ async def record(cfg: Config, db: str, dry_run: bool = False) -> int:
     live = runner.LiveRunner(cfg)
     live.agent = agent = ForwardAgent(cfg)
     if not agent.active:
-        print("The forward test needs agent.enabled: true and ANTHROPIC_API_KEY.")
+        print("The forward test needs agent.enabled: true and "
+              + ("ANTHROPIC_API_KEY." if TRANSPORT == "api" else "Claude Code (claude) on PATH."))
         return 2
     live.journal.db.execute(SCHEMA)
     live.journal.db.execute(WEB_TABLE)

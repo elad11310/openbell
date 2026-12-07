@@ -258,6 +258,17 @@ answer is noisy. On Dec 4 2026, 4 answers to the same input agreed at a rank cor
 0.60 on average and shared only 2 of their top 5. Averaging 3 should make any real skill about
 17% stronger; it cannot create skill. Extra cost about $0.34 a day.
 
+How the agents are asked (`TRANSPORT` in `forward.py`): since Dec 8 2026 through Claude Code
+without a screen (`claude -p`) on the user's Claude plan, not through the paid API. Each call
+replaces Claude Code's own instructions with the agent's, offers no tools (only web search for
+the web agent), runs in an empty folder and has `ANTHROPIC_API_KEY` removed, so the plan is used.
+The login is `CLAUDE_CODE_OAUTH_TOKEN` in `.env` (made once with `claude setup-token` in a normal
+terminal), or else the `claude /login` session. A morning (gate, 3 answers, web agent) used about
+10% of a Pro plan's 5-hour limit on Dec 7. Claude Code's web search is done by a small model that
+summarises the results, so the web agent differs from the API one. The transport is part of the
+setup name (`sub-`): answers through the API and the plan never mix, and a failed call is a missed
+day, never retried through the other. `TRANSPORT = "api"` switches back.
+
 On the development PC a Windows task named "OpenBell forward test" starts it on weekdays at
 14:45 Israel time and writes to `forward.log`. In PowerShell:
 `Disable-ScheduledTask "OpenBell forward test"` and `Enable-ScheduledTask "OpenBell forward test"`

@@ -94,6 +94,7 @@ def morning(tmp_path, monkeypatch):
     monkeypatch.setattr(FakeAnthropic, "fail_scores", 0)
     monkeypatch.setattr(FakeAnthropic, "fail_web", False)
     monkeypatch.setattr(FakeAnthropic, "web_requests", [])
+    monkeypatch.setattr(F, "TRANSPORT", "api")
     cfg = Config()
     cfg.db_path = str(tmp_path / "live.db")
 
@@ -177,6 +178,74 @@ def test_failing_extra_answers_do_not_touch_the_main_test(morning, monkeypatch):
     monkeypatch.setattr(F.ForwardAgent, "score_extra", broken)
     assert asyncio.run(F.record(cfg, db)) == 0
     assert len(saved(db)) == 6 and Journal(db).rows("SELECT * FROM forecast_runs") == []
+
+
+class FakeCli:
+    """Stands in for `claude -p`: answers like FakeAnthropic, as stream-json lines."""
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, cmd, input, env, cwd, **kw):
+        self.calls.append(SimpleNamespace(cmd=cmd, env=env, cwd=cwd))
+        arg = lambda name: cmd[cmd.index(name) + 1]
+        system, data = arg("--system-prompt"), json.loads(input)
+        events = []
+        if system == F.WEB_SYSTEM:
+            events += [{"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "w1", "name": "WebSearch", "input": {"query": "market today"}}]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "w1", "content":
+                     'Web search results for query: "market today"\n\nLinks: [{"title":"Futures fall",'
+                     '"url":"https://a.example/1"}]\n\nSummary text'}]}}]
+            out = {"scores": [{"ticker": r["ticker"], "score": 100 - i, "reason": "web"}
+                              for i, r in enumerate(data["stocks"])], "extra": [{"ticker": "DULLA", "reason": "news"}]}
+        elif system == F.SCORE_SYSTEM:
+            out = {"scores": [{"ticker": r["ticker"], "score": 50 + i, "reason": "x"} for i, r in enumerate(data)]}
+        else:
+            out = {"decisions": [{"ticker": r["ticker"], "approve": r["ticker"] != "HOTA", "reason": "x"}
+                                 for r in data]}
+        events.append({"type": "result", "is_error": False, "num_turns": 3, "structured_output": out,
+                       "modelUsage": {"m": {"inputTokens": 5, "outputTokens": 7, "cacheReadInputTokens": 9}}})
+        return SimpleNamespace(returncode=0, stderr="", stdout="\n".join(json.dumps(e) for e in events))
+
+
+def test_subscription_asks_claude_code_without_the_api_key(morning, monkeypatch):
+    sess, cfg, db, _ = morning
+    monkeypatch.setattr(F, "TRANSPORT", "subscription")
+    monkeypatch.setattr(F.shutil, "which", lambda name: "C:/bin/claude.exe")
+    cli = FakeCli()
+    monkeypatch.setattr(F.subprocess, "run", cli)
+    assert asyncio.run(F.record(cfg, db)) == 0
+    main, web = saved(db), web_saved(db)
+    assert main["HOTA"]["score"] == 50 and main["HOTA"]["gate"] == 0 and main["HOTB"]["gate"] == 1
+    assert main["HOTA"]["setup"] == F.setup_id(cfg) and "/sub-" in F.setup_id(cfg)
+    assert web["HOTA"]["score"] == 100 and web["DULLA"]["added"] == 1 and "/sub-web-" in web["HOTA"]["setup"]
+    assert len(Journal(db).rows("SELECT * FROM forecast_runs")) == 12
+    found = Journal(db).rows("SELECT * FROM web_search")
+    assert [(r["query"], json.loads(r["results"])) for r in found] ==         [("market today", [{"title": "Futures fall", "url": "https://a.example/1", "age": None}])]
+    assert FakeAnthropic.web_requests == []                           # the API was never asked
+    assert len(cli.calls) == 5                                        # gate, main, 2 extra, web
+    for c in cli.calls:
+        assert "ANTHROPIC_API_KEY" not in c.env and "ALPACA_API_KEY" in c.env
+        assert c.cmd[c.cmd.index("--model") + 1] in (cfg.agent.model, F.WEB_MODEL)
+        assert c.cmd[c.cmd.index("--tools") + 1] in ("", "WebSearch")
+        assert c.cwd != "." and "openbell" not in c.cwd.lower().replace("openbell_", "")
+
+
+def test_claude_cli_failures_raise(monkeypatch):
+    monkeypatch.setattr(F.shutil, "which", lambda name: None)
+    with pytest.raises(ValueError, match="not installed"):
+        F.claude_cli("s", "u", {}, "m", "medium")
+    monkeypatch.setattr(F.shutil, "which", lambda name: "claude")
+    refused = {"type": "result", "is_error": False, "result": "I cannot"}          # no structured_output
+    monkeypatch.setattr(F.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stderr="", stdout=json.dumps(refused)))
+    with pytest.raises(ValueError, match="I cannot"):
+        F.claude_cli("s", "u", {"type": "object"}, "m", "medium")
+    monkeypatch.setattr(F.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=1, stderr="usage limit reached", stdout=""))
+    with pytest.raises(ValueError, match="usage limit"):
+        F.claude_cli("s", "u", {"type": "object"}, "m", "medium")
 
 
 def test_parse_web_keeps_only_new_allowed_extras():
