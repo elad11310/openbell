@@ -35,6 +35,7 @@ from . import runner
 from .agent import Agent, build_request
 from .alpaca import AlpacaData
 from .config import Config
+from .finnhub import Finnhub
 from .journal import Journal
 from .market_calendar import NY, MarketCalendar
 from .models import Bar, Session
@@ -846,6 +847,153 @@ def report_rules(rows: list, scan: list, daily: dict, benchmark: str, dates: lis
     print(f"  With {len(RULES) + 1} rules, one will look good by luck: trust only a large, steady difference.")
 
 
+# Robustness of the main agent: does its result survive without its luckiest days, rise step by
+# step with the score, come from a sector, depend on the market's direction, and which of its
+# reasons work? Fixed on day 5 of the subscription setup (Dec 14 2026), before any result could
+# steer the choice. Side measures, never in the verdict. See ANALYSIS_PLAN.md.
+GROUPS = 5                   # score staircase: the day's stocks in this many groups by score
+# Finnhub industry -> SPDR sector fund. Approximate: Finnhub's "Retail" holds both kinds of
+# shop, and a few industries straddle two sectors.
+SECTOR_FUND = {
+    **dict.fromkeys(["Technology", "Semiconductors", "Communications"], "XLK"),
+    **dict.fromkeys(["Financial Services", "Insurance", "Banking"], "XLF"),
+    **dict.fromkeys(["Health Care", "Biotechnology", "Pharmaceuticals", "Life Sciences Tools & Services"], "XLV"),
+    **dict.fromkeys(["Retail", "Hotels, Restaurants & Leisure", "Automobiles",
+                     "Textiles, Apparel & Luxury Goods", "Leisure Products", "Diversified Consumer Services",
+                     "Distributors"], "XLY"),
+    **dict.fromkeys(["Consumer products", "Beverages", "Tobacco", "Food Products"], "XLP"),
+    **dict.fromkeys(["Media", "Telecommunication"], "XLC"),
+    **dict.fromkeys(["Aerospace & Defense", "Electrical Equipment", "Commercial Services & Supplies",
+                     "Trading Companies & Distributors", "Airlines", "Machinery", "Construction",
+                     "Professional Services", "Industrial Conglomerates", "Building",
+                     "Logistics & Transportation", "Road & Rail", "Marine",
+                     "Transportation Infrastructure"], "XLI"),
+    **dict.fromkeys(["Metals & Mining", "Chemicals", "Packaging", "Paper & Forest"], "XLB"),
+    "Energy": "XLE", "Utilities": "XLU", "Real Estate": "XLRE",
+}
+FUNDS = sorted(set(SECTOR_FUND.values()))
+# Themes in the agent's reasons, by keyword (lower case). A reason can match several.
+THEMES = {
+    "defensive": ["defensive", "utility", "utilities", "staple", "safe", "low beta", "risk-off", "risk off"],
+    "bounce": ["rebound", "bounce", "oversold", "gap down", "gap-down", "fill", "reversal", "mean revert"],
+    "momentum": ["momentum", "breakout", "new high", "at high", "near high", "near its high", "strong rs",
+                 "relative strength", "uptrend", "trend"],
+    "earnings": ["earnings", "guidance", "outlook", "beat", "results", "quarter", "revenue"],
+    "analyst": ["upgrade", "downgrade", "initiat", "price target", "pt raise", "analyst", "buy rating"],
+    "company news": ["acquisition", "acquire", "merger", "deal", "contract", "fda", "approval", "buyback",
+                     "dividend", "offering", "launch", "partnership"],
+}
+INDUSTRY_SCHEMA = """CREATE TABLE IF NOT EXISTS industry (symbol TEXT PRIMARY KEY, name TEXT)"""
+
+
+async def industries(finnhub, journal: Journal, symbols: set) -> dict:
+    """symbol -> Finnhub industry, looked up once and kept in the industry table."""
+    journal.db.execute(INDUSTRY_SCHEMA)
+    have = {r["symbol"]: r["name"] for r in journal.rows("SELECT * FROM industry")}
+    new = await finnhub.industries(sorted(set(symbols) - set(have)))
+    if new:
+        with journal.db:
+            journal.db.executemany("INSERT OR REPLACE INTO industry VALUES (?, ?)", list(new.items()))
+    return {**have, **new}
+
+
+def report_robust(rows: list, daily: dict, benchmark: str, dates: list, main_days: list,
+                  industry: dict) -> None:
+    """The robustness checks of the main agent, on its finished same-day results."""
+    if not main_days:
+        return
+    px = {s: {b.ts.date(): b for b in bars} for s, bars in daily.items()}
+
+    def ret(sym, day):
+        b = px.get(sym, {}).get(date.fromisoformat(day))
+        return (b.c / b.o - 1) * 100 if b else None
+    by_day: dict = {}
+    for r in rows:
+        by_day.setdefault(r["day"], []).append(r)
+    net = [d["top_net"] for d in main_days]
+    print(f"\nRobustness of the main agent (side measure, not in the verdict): {len(main_days)} days")
+
+    # 1. Without the luckiest days.
+    print("  1. Without the luckiest days")
+    best = sorted(net, reverse=True)
+    print(f"     {'top ' + str(TOP) + ' minus SPY, all days':34s} {st.mean(net):+7.3f}%")
+    for k in (1, 3):
+        rest = best[k:]
+        print(f"     {'without the best ' + (str(k) + ' days' if k > 1 else 'day'):34s} "
+              + (f"{st.mean(rest):+7.3f}%" if rest else "    n/a"))
+    print(f"     {'median day':34s} {st.median(net):+7.3f}%")
+    print(f"     {'days it beat SPY after costs':34s} {sum(x > 0 for x in net)} of {len(net)}")
+
+    # 2. Score staircase.
+    steps = [[] for _ in range(GROUPS)]
+    spread = []
+    for d in main_days:
+        spy = ret(benchmark, d["day"])
+        got = sorted(((r, v) for r in by_day[d["day"]] if (v := ret(r["symbol"], d["day"])) is not None),
+                     key=lambda x: (x[0]["score"], -x[0]["rank"]))
+        if spy is None or len(got) < GROUPS:
+            continue
+        cut = [got[i * len(got) // GROUPS:(i + 1) * len(got) // GROUPS] for i in range(GROUPS)]
+        means = [st.mean(v for _, v in g) - spy for g in cut]
+        for i, m in enumerate(means):
+            steps[i].append(m)
+        spread.append(means[-1] - means[0])
+    print(f"  2. Score staircase: the day's stocks in {GROUPS} groups by score, each minus SPY (before costs)")
+    for i, x in enumerate(steps):
+        if x:
+            label = "lowest scores" if i == 0 else "highest scores" if i == GROUPS - 1 else f"group {i + 1}"
+            print(f"     {label:34s} {st.mean(x):+7.3f}%")
+    if spread:
+        avg = [st.mean(x) for x in steps if x]
+        up = sum(b > a for a, b in zip(avg, avg[1:]))
+        print(f"     {'highest minus lowest group':34s} {st.mean(spread):+7.3f}%  {t_text(spread, 0)}  "
+              f"(steps up: {up} of {len(avg) - 1})")
+
+    # 3. Sectors.
+    crowded, picked_vs_fund, fund_vs_spy, unknown = 0, [], [], 0
+    for d in main_days:
+        funds = [SECTOR_FUND.get(industry.get(s, "")) for s in d["top"]]
+        unknown += funds.count(None)
+        counts = [funds.count(f) for f in set(funds) if f]
+        crowded += bool(counts) and max(counts) >= 3
+        spy = ret(benchmark, d["day"])
+        pairs = [(v, w) for s, f in zip(d["top"], funds)
+                 if f and (v := ret(s, d["day"])) is not None and (w := ret(f, d["day"])) is not None]
+        if pairs and spy is not None:
+            picked_vs_fund.append(st.mean(v - w for v, w in pairs))
+            fund_vs_spy.append(st.mean(w for _, w in pairs) - spy)
+    print(f"  3. Sectors of the top {TOP} (sector funds: {', '.join(FUNDS)})")
+    print(f"     {'days with 3+ from one sector':34s} {crowded} of {len(main_days)}"
+          + (f"  ({unknown} picks without a known sector)" if unknown else ""))
+    if picked_vs_fund:
+        print(f"     {'their sector funds minus SPY':34s} {st.mean(fund_vs_spy):+7.3f}%  {t_text(fund_vs_spy, 0)}"
+              "   <- the sector bet")
+        print(f"     {'stocks minus their sector funds':34s} {st.mean(picked_vs_fund):+7.3f}%  "
+              f"{t_text(picked_vs_fund, 0)}   <- the stock picking (both before costs)")
+
+    # 4. Market direction.
+    print("  4. By the market's direction (SPY open to close)")
+    for label, keep in (("days SPY rose", lambda x: x > 0), ("days SPY fell", lambda x: x <= 0)):
+        x = [d["top_net"] for d in main_days if (s := ret(benchmark, d["day"])) is not None and keep(s)]
+        print(f"     {label + ' (' + str(len(x)) + ')':34s} " + (f"{st.mean(x):+7.3f}%" if x else "    n/a"))
+
+    # 5. The agent's reasons.
+    found: dict = {k: [] for k in THEMES}
+    for d in main_days:
+        spy = ret(benchmark, d["day"])
+        why = {r["symbol"]: (r["reason"] or "").lower() for r in by_day[d["day"]]}
+        for s in d["top"]:
+            v = ret(s, d["day"])
+            if v is None or spy is None:
+                continue
+            for theme, words in THEMES.items():
+                if any(w in why.get(s, "") for w in words):
+                    found[theme].append(v - spy)
+    print(f"  5. By the theme of the agent's reason, top {TOP} picks minus SPY (before costs; by keyword)")
+    for theme, x in found.items():
+        print(f"     {theme + ' (' + str(len(x)) + ' picks)':34s} " + (f"{st.mean(x):+7.3f}%" if x else "    n/a"))
+
+
 def verdict(days: list) -> str:
     """The pass test on same-day results, fixed in advance and judged on the first TEST_DAYS."""
     if len(days) < TEST_DAYS:
@@ -881,7 +1029,7 @@ async def report(cfg: Config, db: str) -> int:
         print("No finished session yet.")
         return 0
     src = AlpacaData(cfg.alpaca_key, cfg.alpaca_secret, "sip")
-    names = sorted({r["symbol"] for r in rows + web_rows} | {cfg.benchmark})
+    names = sorted({r["symbol"] for r in rows + web_rows} | {cfg.benchmark} | set(FUNDS))
     daily: dict = {}
     for i in range(0, len(names), 200):
         # A day earlier than the first open: a daily bar is stamped at midnight New York.
@@ -906,6 +1054,8 @@ async def report(cfg: Config, db: str) -> int:
             same_day = days
     report_rules(rows, journal.rows("SELECT day, symbol, metrics FROM scan WHERE day >= ?", (recorded[0],)),
                  daily, cfg.benchmark, dates, same_day)
+    industry = await industries(Finnhub(cfg.finnhub_key), journal, {s for d in same_day for s in d["top"]})
+    report_robust(rows, daily, cfg.benchmark, dates, same_day, industry)
     await report_versions(src, journal, same_day, daily, cfg.benchmark, sessions)
     report_avg(rows, journal.rows("SELECT * FROM forecast_runs"), daily, cfg.benchmark, dates, same_day)
     report_web(web_rows, daily, cfg.benchmark, dates, same_day)

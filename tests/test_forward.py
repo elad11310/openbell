@@ -391,6 +391,47 @@ def test_averaged_agent_scores_each_stock_by_the_mean_of_its_answers(capsys):
     assert capsys.readouterr().out == ""
 
 
+def test_robustness_checks(capsys):
+    days = [s.day for s in MarketCalendar().sessions_between("2026-11-09", "2026-11-13")]
+
+    def bar(sym, d, o, c):
+        return Bar(sym, datetime(d.year, d.month, d.day, 5, tzinfo=UTC), o, max(o, c), min(o, c), c, 1e6)
+    # Ten stocks a day; S{i} gains i% open to close, and the agent scores them in that order.
+    # Day 1 is a lucky day: S9 gains 50%. SPY rises 1% on days 1-3 and falls 1% on day 4.
+    daily: dict = {}
+    for n, d in enumerate(days[:4]):
+        for i in range(10):
+            daily.setdefault(f"S{i}", []).append(bar(f"S{i}", d, 100, 150 if (n, i) == (0, 9) else 100 + i))
+        daily.setdefault("SPY", []).append(bar("SPY", d, 100, 99 if n == 3 else 101))
+        daily.setdefault("XLU", []).append(bar("XLU", d, 100, 102))
+    rows = [{"day": d.isoformat(), "symbol": f"S{i}", "score": 10 * i, "rank": 10 - i, "gate": 1,
+             "made_at": d.isoformat() + "T14:08:00+00:00",
+             "reason": "Defensive utility near highs" if i == 9 else "Gap down rebound" if i == 8 else "x"}
+            for d in days[:4] for i in range(10)]
+    main, _ = F.day_results(rows, daily, "SPY", days, 1)
+    assert len(main) == 4
+    # S5..S9 average 7%: 7 - 1 - costs on days 2-3, 8.2 more on day 1 (41/5), and 7 + 1 - costs on
+    # day 4, when SPY fell.
+    plain, fell = 7 - 1 - F.COST_PCT, 7 + 1 - F.COST_PCT
+    by_day = [plain + 8.2, plain, plain, fell]
+    industry = {"S9": "Utilities", "S8": "Utilities", "S7": "Utilities", "S6": "Banking"}
+    F.report_robust(rows, daily, "SPY", days, main, industry)
+    out = capsys.readouterr().out
+    line = lambda text: next(x for x in out.splitlines() if text in x)
+    assert f"{sum(by_day) / 4:+.3f}%" in line("all days")
+    assert f"{(2 * plain + fell) / 3:+.3f}%" in line("without the best day")
+    assert f"{(plain + fell) / 2:+.3f}%" in line("median day")
+    assert "4 of 4" in line("days it beat SPY")
+    # Staircase: groups of two (S0-S1 ... S8-S9), each a step up.
+    assert "steps up: 4 of 4" in line("highest minus lowest group")
+    assert f"{(3 * (0.5 - 1) + 0.5 + 1) / 4:+.3f}%" in line("lowest scores")
+    # Three utilities in the top 5 every day; one stock (S5) without a sector.
+    assert "4 of 4" in line("days with 3+ from one sector") and "4 picks without a known sector" in out
+    assert "the sector bet" in out and "the stock picking" in out and "stocks minus their sector funds" in out
+    assert "(3)" in line("days SPY rose") and f"{fell:+.3f}%" in line("days SPY fell")
+    assert "defensive (4 picks)" in out and "bounce (4 picks)" in out and "analyst (0 picks)" in out
+
+
 def test_entry_and_exit_versions():
     sess = MarketCalendar().current_or_next(datetime(2026, 11, 10, 5, tzinfo=UTC))
     cost = F.COST_PCT
@@ -505,6 +546,14 @@ def test_report_reads_saved_scores_and_prices(morning, monkeypatch, capsys):
         ts = datetime(sess.day.year, sess.day.month, sess.day.day, 5, tzinfo=UTC)
         bars.append(Bar(s, ts, 100, 102, 99, 101, 1e6))
     monkeypatch.setattr(F, "AlpacaData", lambda *a: StubData(prices))
+
+    class StubIndustries:
+        def __init__(self, key):
+            pass
+
+        async def industries(self, symbols):
+            return {s: "Utilities" for s in symbols}
+    monkeypatch.setattr(F, "Finnhub", StubIndustries)
     at(sess.close + timedelta(minutes=5))
     asyncio.run(F.report(cfg, db))
     assert "No finished session" in capsys.readouterr().out
@@ -514,6 +563,8 @@ def test_report_reads_saved_scores_and_prices(morning, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Entry/exit versions" in out and "3 stock-days without minute prices" in out
     assert "Simple rules on the same candidates" in out and "biggest gap up" in out
+    assert "Robustness of the main agent" in out and "Score staircase" in out
+    assert len(Journal(db).rows("SELECT * FROM industry")) == 3       # the top 3 kept for next time
     # The fake gives the same answer every time, so the averaged agent equals the main one.
     assert "Agent averaged over 3 answers" in out
     assert next(x for x in out.splitlines() if "two answers agree" in x).split()[5] == "+1.000"

@@ -232,6 +232,14 @@ costs, and the agent minus the rule on the same days. If a rule does as well as 
 agent adds nothing. With 8 rules one will look good by luck, so only a large, steady
 difference counts. Side measures, not in the verdict.
 
+The report also checks whether the main agent's result is real or luck (robustness, side
+measures fixed on Dec 14 2026): the result without its best days and the median day; a score
+"staircase" (each day's stocks in 5 groups by score, each against SPY); how much of it is a
+sector bet (sector funds minus SPY) and how much stock picking (stocks minus their sector funds,
+sectors from Finnhub, kept in the `industry` table); up against down market days; and the
+themes of the agent's reasons. How to read all of it, and what to decide after day 120, is in
+[ANALYSIS_PLAN.md](ANALYSIS_PLAN.md).
+
 Costs: a trade at the official open or close is an auction, one price for everyone, so it
 crosses no bid/ask spread; each such trade is charged 0.02% (the test's 0.08% = 4 trades: buy
 the stock, sell SPY, and the reverse). A trade at any other minute (A, B and D buying, C's stop

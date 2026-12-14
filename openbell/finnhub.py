@@ -72,6 +72,28 @@ class Finnhub:
             log.warning("earnings calendar unavailable (%s)", type(e).__name__)
             return {}
 
+    async def industries(self, symbols: list) -> dict:
+        """symbol -> Finnhub's industry name (e.g. "Utilities"). Missing = unknown. Sequential
+        and paced like `profitable`, for the same rate limit."""
+        if not self.active:
+            return {}
+        out: dict = {}
+        async with httpx.AsyncClient(timeout=20) as c:
+            for sym in symbols:
+                try:
+                    r = await c.get(f"{BASE}/stock/profile2", params={"symbol": sym, "token": self.key})
+                    if r.status_code == 429:
+                        await asyncio.sleep(5)
+                        continue
+                    r.raise_for_status()
+                    name = (r.json() or {}).get("finnhubIndustry")
+                    if name:
+                        out[sym] = name
+                except Exception as e:
+                    log.warning("profile lookup failed for %s (%s)", sym, type(e).__name__)
+                await asyncio.sleep(1.1)        # stay under 60 calls a minute
+        return out
+
     async def profitable(self, symbols: list) -> dict:
         """symbol -> True/False from trailing net margin (or EPS). Missing = unknown."""
         if not self.active:
