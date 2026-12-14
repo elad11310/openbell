@@ -574,3 +574,30 @@ def test_report_reads_saved_scores_and_prices(morning, monkeypatch, capsys):
     assert "Agent + web search" in out and "minus the main agent, same days" in out
     line = next(x for x in out.splitlines() if "its own added stocks minus SPY" in x)
     assert f"{-F.COST_PCT:+.3f}%" in line and "1 stocks" in line
+
+
+def test_one_day_in_detail(morning, monkeypatch, capsys):
+    sess, cfg, db, at = morning
+    asyncio.run(F.record(cfg, db))
+    day = sess.day.isoformat()
+    capsys.readouterr()
+    assert asyncio.run(F.report_day(cfg, db, "11/10")) == 2
+    assert asyncio.run(F.report_day(cfg, db, "2026-11-01")) == 1            # nothing recorded
+    at(sess.close)                                                         # not over for 20 minutes
+    assert asyncio.run(F.report_day(cfg, db, day)) == 0
+    out = capsys.readouterr().out
+    assert "scores only" in out and "Main agent, top" in out and "Averaged agent (3 answers)" in out
+    assert "Web agent" in out and "DULLA" in out and "searched: market today | HOTA news" in out
+    prices = market(sess)
+    for s, bars in prices.items():                                         # the session itself
+        ts = datetime(sess.day.year, sess.day.month, sess.day.day, 5, tzinfo=UTC)
+        bars.append(Bar(s, ts, 100, 103, 99, 102 if s == "HOTF" else 101, 1e6))
+    monkeypatch.setattr(F, "AlpacaData", lambda *a: StubData(prices))
+    monkeypatch.setattr(F, "TOP", 3)                                       # six names in this market
+    at(sess.close + timedelta(hours=1))
+    assert asyncio.run(F.report_day(cfg, db, day)) == 0
+    out = capsys.readouterr().out
+    assert "SPY open to close +1.00%" in out and "top 3 minus SPY after costs" in out
+    assert "Simple rules" in out and "not enough numbers that day" in out
+    best = out.split("best candidates")[1].splitlines()[1]
+    assert best.split()[0] == "HOTF" and "place   1 of 6" in best                # the agent's top pick

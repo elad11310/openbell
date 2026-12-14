@@ -13,7 +13,7 @@ python -m pytest tests/test_engine.py::test_name -q   # single test
 python -m openbell sim --days 20 --serve              # synthetic smoke run + dashboard (with charts), no keys
 python -m openbell replay --start 2026-09-01 --end 2026-10-30   # real historical minute bars (Alpaca keys)
 python -m openbell doctor                             # checks every external service with real keys
-python -m openbell forward                            # save the agent's scores before the open, no trades (--report, --dry-run)
+python -m openbell forward                            # save the agent's scores before the open, no trades (--report, --report --day YYYY-MM-DD, --dry-run)
 python -m openbell run                                # live loop, dashboard on 127.0.0.1:8000
 ```
 

@@ -29,7 +29,14 @@ Run the analysis with:
 python -m openbell forward --report
 ```
 
-Each section below matches a section of that report.
+Each section below matches a section of that report. To look into a single day (which stocks each agent picked, how each
+did, and where the agent placed the day's best and worst movers):
+
+```
+python -m openbell forward --report --day 2026-12-11
+```
+
+A single day is for understanding, never for judging: one day is noise.
 
 ## 1. Data health (check first, every time)
 

@@ -163,9 +163,11 @@ def cmd_replay(args) -> int:
 def cmd_forward(args) -> int:
     """Forward test of the agent: save today's scores before the open, or show the results."""
     from .alpaca import FatalFeedError
-    from .forward import record, report
+    from .forward import record, report, report_day
     cfg = load_config(args.config)
     try:
+        if args.day:
+            return asyncio.run(report_day(cfg, args.db, args.day))
         return asyncio.run(report(cfg, args.db) if args.report else record(cfg, args.db, args.dry_run))
     except FatalFeedError as e:
         print(f"Cannot run the forward test: {e}", file=sys.stderr)
@@ -204,6 +206,7 @@ def main() -> int:
     f = sub.add_parser("forward", help="score today's candidates before the open, without trading")
     f.add_argument("--report", action="store_true", help="show the results so far")
     f.add_argument("--dry-run", action="store_true", help="score now and save nothing")
+    f.add_argument("--day", help="one recorded day in detail, YYYY-MM-DD (use with --report)")
     f.add_argument("--db", default="forward.db")        # separate from the paper account
     f.set_defaults(fn=cmd_forward)
     args = ap.parse_args()

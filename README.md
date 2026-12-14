@@ -210,7 +210,9 @@ close. Scores go to `forward.db`; the paper account is not touched. Scores that
 arrive after the open are thrown away, and a missed day stays missed.
 
 `python -m openbell forward --report` shows the results so far, and `--dry-run` scores now and
-saves nothing. The pass test was fixed before day 1 and is judged once, on the first 120
+saves nothing. `--report --day 2026-12-11` shows one recorded day in detail: each agent's top 5 with
+scores, returns and reasons, the web agent's searches, the simple rules, and the day's best and
+worst candidates with the main agent's place for them (returns appear 20 minutes after the close). The pass test was fixed before day 1 and is judged once, on the first 120
 recorded days: the daily rank correlation between score and return needs t of at least 2, and
 the top 5 must beat SPY on average after 0.08% a day in costs. Changing the model, effort,
 scoring prompt, scanner or swing settings starts a new count. A pass shows ranking skill, not

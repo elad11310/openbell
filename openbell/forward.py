@@ -1006,6 +1006,115 @@ def verdict(days: list) -> str:
             f"(t {t:+.1f}, needs 2), top {TOP} vs SPY after costs {net:+.3f}% a day (needs to be above 0).")
 
 
+async def report_day(cfg: Config, db: str, day: str) -> int:
+    """One recorded day in detail: each agent's top TOP with scores, returns and reasons, the
+    simple rules, and the day's best and worst candidates with the main agent's place for them.
+    Returns appear once the session has been over for 20 minutes."""
+    try:
+        when = date.fromisoformat(day)
+    except ValueError:
+        print(f"--day needs a date like 2026-12-11, not {day!r}.")
+        return 2
+    day = when.isoformat()
+    journal = Journal(db)
+    for table in (SCHEMA, WEB_TABLE, RUNS_TABLE):
+        journal.db.execute(table)
+    rows = journal.rows("SELECT * FROM forecast WHERE day=? ORDER BY rank", (day,))
+    if not rows:
+        print(f"{day}: nothing recorded (a weekend, a holiday or a missed day).")
+        return 1
+    setup = rows[0]["setup"]
+    runs = journal.rows("SELECT * FROM forecast_runs WHERE day=? AND setup=?", (day, setup))
+    web = journal.rows("SELECT * FROM forecast_web WHERE day=?", (day,))
+    scan = journal.rows("SELECT symbol, metrics FROM scan WHERE day=?", (day,))
+    sess = MarketCalendar().sessions_between(day, day)[0]
+    made = datetime.fromisoformat(max(r["made_at"] for r in rows))
+    print(f"{day}, setup {setup}: {len(rows)} stocks scored at {made.astimezone(NY):%H:%M} New York "
+          f"({made.astimezone():%H:%M} here), {(sess.open - made).total_seconds() / 60:.0f} minutes before the open")
+    finished = sess.close <= runner.utcnow() - timedelta(minutes=20)
+    daily: dict = {}
+    if finished:
+        src = AlpacaData(cfg.alpaca_key, cfg.alpaca_secret, "sip")
+        names = sorted({r["symbol"] for r in rows + web} | {cfg.benchmark})
+        for i in range(0, len(names), 200):
+            daily.update(await src.bars(names[i:i + 200], "1Day", sess.open - timedelta(days=1), sess.close,
+                                        feed="sip"))
+    ret = {s: (b.c / b.o - 1) * 100 for s, bars in daily.items() for b in bars if b.ts.date() == when}
+    spy = ret.get(cfg.benchmark)
+    if not finished:
+        print(f"The session is not over yet ({sess.close.astimezone():%H:%M} here, data 20 minutes later): "
+              "scores only.")
+    elif spy is None:
+        print("No SPY price for that day: scores only.")
+    else:
+        every = [ret[r["symbol"]] for r in rows if r["symbol"] in ret]
+        print(f"SPY open to close {spy:+.2f}%. All {len(every)} candidates {st.mean(every):+.2f}% on average "
+              f"({st.mean(every) - spy:+.2f}% against SPY).")
+    order = {r["symbol"]: i + 1 for i, r in enumerate(sorted(rows, key=lambda r: (-r["score"], r["rank"])))}
+
+    def line(sym, score, why):
+        r = ret.get(sym)
+        money = f"{r:+7.2f}%  {r - spy:+7.2f}%" if r is not None and spy is not None else f"{'':8s}  {'':8s}"
+        return f"  {sym:6s} {score:>9s}  {money}  {(why or '')[:70]}"
+
+    def result(day_rows, label):
+        got = day_results(day_rows, daily, cfg.benchmark, [when], 1)[0] if spy is not None else []
+        if got:
+            d = got[0]
+            print(f"  {label}: top {TOP} minus SPY after costs {d['top_net']:+.3f}%, "
+                  f"rank correlation {d['corr']:+.3f}")
+
+    head = f"  {'stock':6s} {'score':>9s}  {'return':>8s}  {'vs SPY':>8s}  reason"
+    print(f"\nMain agent, top {TOP} (the test)")
+    print(head)
+    for r in sorted(rows, key=lambda r: (-r["score"], r["rank"]))[:TOP]:
+        print(line(r["symbol"], str(r["score"]), r["reason"]))
+    result(rows, "result")
+
+    if runs:
+        answers: dict = {r["symbol"]: [r["score"]] for r in rows}
+        for r in sorted(runs, key=lambda r: r["run"]):
+            if r["symbol"] in answers:
+                answers[r["symbol"]].append(r["score"])
+        avg = [{**r, "score": st.mean(answers[r["symbol"]])} for r in rows]
+        print(f"\nAveraged agent ({1 + len({r['run'] for r in runs})} answers), top {TOP}")
+        print(head.replace("reason", "the answers"))
+        for r in sorted(avg, key=lambda r: (-r["score"], r["rank"]))[:TOP]:
+            print(line(r["symbol"], f"{r['score']:.0f}", " / ".join(str(x) for x in answers[r["symbol"]])))
+        result(avg, "result")
+
+    if web:
+        print(f"\nWeb agent ({web[0]['setup']}), top {TOP}")
+        print(head)
+        own = [r for r in web if not r["added"]]
+        for r in sorted(own, key=lambda r: (-r["score"], r["rank"]))[:TOP]:
+            print(line(r["symbol"], str(r["score"]), r["reason"]))
+        result(own, "result")
+        for r in web:
+            if r["added"]:
+                print(line(r["symbol"], "added", r["reason"]))
+        searched = journal.rows("SELECT query FROM web_search WHERE day=? ORDER BY n", (day,))
+        if searched:
+            print(f"  searched: " + " | ".join(r["query"] for r in searched))
+
+    if spy is not None and ret:
+        metrics = {s["symbol"]: json.loads(s["metrics"] or "{}") for s in scan}
+        print(f"\nSimple rules, top {TOP} minus SPY after costs")
+        for name, rule in RULES.items():
+            scored = [{**r, "score": v} for r in rows
+                      if r["symbol"] in metrics and (v := rule(metrics[r["symbol"]], r)) is not None]
+            got = day_results(scored, daily, cfg.benchmark, [when], 1)[0]
+            print(f"  {name:28s} " + (f"{got[0]['top_net']:+7.3f}%  ({', '.join(got[0]['top'])})" if got
+                                      else "not enough numbers that day"))
+        moved = sorted((r for r in rows if r["symbol"] in ret), key=lambda r: -ret[r["symbol"]])
+        for title, part in (("best", moved[:TOP]), ("worst", moved[-TOP:][::-1])):
+            print(f"\nThe day's {TOP} {title} candidates, and the main agent's place for them (1 = its top)")
+            for r in part:
+                print(f"  {r['symbol']:6s} {ret[r['symbol']] - spy:+7.2f}% vs SPY   place {order[r['symbol']]:3d} "
+                      f"of {len(rows)}, score {r['score']:3d}  {(r['reason'] or '')[:60]}")
+    return 0
+
+
 async def report(cfg: Config, db: str) -> int:
     journal = Journal(db)
     journal.db.execute(SCHEMA)
