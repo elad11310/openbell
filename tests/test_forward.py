@@ -29,6 +29,8 @@ class FakeAnthropic:
     fail_scores = 0                                  # how many scoring replies to cut off
     fail_web = False
     web_requests: list = []
+    learn_requests: list = []
+    reflections: list = []
 
     def __init__(self, **kw):
         self.messages = self
@@ -36,7 +38,15 @@ class FakeAnthropic:
     def create(self, **kw):
         rows = json.loads(kw["messages"][0]["content"])
         stop = "end_turn"
-        if kw["system"] == F.SCORE_SYSTEM:
+        if kw["system"] == F.REFLECT_SYSTEM:
+            FakeAnthropic.reflections.append(rows)
+            d = {"lessons": [{"lesson": "Score big gaps lower", "evidence": "gap_pct top fifth", "cases": 40},
+                             {"lesson": "Too thin", "evidence": "one day", "cases": 3}], "notes": "early"}
+        elif kw["system"] == F.LEARN_SYSTEM:
+            FakeAnthropic.learn_requests.append(rows)
+            d = {"scores": [{"ticker": r["ticker"], "score": 90 - i, "reason": "learned"}
+                            for i, r in enumerate(rows["stocks"])]}
+        elif kw["system"] == F.SCORE_SYSTEM:
             # A failed assert here would look like a failed call, and the test would see no rows.
             assert all("rank" not in r for r in rows)          # the scanner's order is hidden
             assert [r["ticker"] for r in rows] == sorted(r["ticker"] for r in rows)
@@ -94,6 +104,8 @@ def morning(tmp_path, monkeypatch):
     monkeypatch.setattr(FakeAnthropic, "fail_scores", 0)
     monkeypatch.setattr(FakeAnthropic, "fail_web", False)
     monkeypatch.setattr(FakeAnthropic, "web_requests", [])
+    monkeypatch.setattr(FakeAnthropic, "learn_requests", [])
+    monkeypatch.setattr(FakeAnthropic, "reflections", [])
     monkeypatch.setattr(F, "TRANSPORT", "api")
     cfg = Config()
     cfg.db_path = str(tmp_path / "live.db")
@@ -180,6 +192,139 @@ def test_failing_extra_answers_do_not_touch_the_main_test(morning, monkeypatch):
     assert len(saved(db)) == 6 and Journal(db).rows("SELECT * FROM forecast_runs") == []
 
 
+def test_learning_agent_is_recorded_with_the_latest_lesson_book(morning, monkeypatch, capsys):
+    sess, cfg, db, _ = morning
+    lessons = [{"lesson": "Score big gaps lower", "evidence": "gap_pct top fifth -1.2%", "cases": 40}]
+    j = Journal(db)
+    j.db.execute(F.BOOK_TABLE)
+    with j.db:
+        j.db.execute("INSERT INTO lesson_book VALUES (3, 'x', 's', '2026-11-06', 10, ?, 'n')", (json.dumps(lessons),))
+
+    async def broken(*a):
+        raise ValueError("no prices")
+    monkeypatch.setattr(F, "update_book", broken)
+    assert asyncio.run(F.record(cfg, db)) == 0
+    assert "the lesson book was not updated: ValueError: no prices" in capsys.readouterr().out
+    assert saved(db)["HOTA"]["score"] == 50                            # the main test is untouched
+    learned = {r["symbol"]: r for r in Journal(db).rows("SELECT * FROM forecast_learn")}
+    assert len(learned) == 6 and learned["HOTA"]["score"] == 90 and learned["HOTA"]["reason"] == "learned"
+    assert learned["HOTA"]["book"] == 3 and learned["HOTA"]["gate"] == 0
+    assert learned["HOTA"]["setup"] == F.setup_id(cfg, learn=True) not in (F.setup_id(cfg), F.setup_id(cfg, web=True))
+    (asked,) = FakeAnthropic.learn_requests
+    assert asked["lessons_from_past_days"] == [{"lesson": "Score big gaps lower", "evidence": "gap_pct top fifth -1.2%"}]
+    assert [r["ticker"] for r in asked["stocks"]] == sorted(learned)
+
+
+def test_parse_book_keeps_only_well_supported_lessons(monkeypatch):
+    monkeypatch.setattr(F, "LEARN_MAX_LESSONS", 2)
+    reply = {"lessons": [{"lesson": "a", "evidence": "e", "cases": 40}, {"lesson": "thin", "evidence": "", "cases": 3},
+                         {"lesson": " ", "evidence": "", "cases": 99}, {"lesson": "b", "evidence": "e", "cases": 15},
+                         {"lesson": "c", "evidence": "e", "cases": 50}], "notes": "n"}
+    lessons, notes = F.parse_book(json.dumps(reply))
+    assert [x["lesson"] for x in lessons] == ["a", "b"] and notes == "n"
+    assert F.parse_book(json.dumps({"lessons": [], "notes": ""})) == ([], "")      # an empty book is fine
+    with pytest.raises(ValueError):
+        F.parse_book(json.dumps({"notes": "x"}))
+
+
+def test_reflection_reads_only_finished_past_days_and_comes_every_few_days(tmp_path, monkeypatch):
+    monkeypatch.setattr(F, "TRANSPORT", "api")
+    cfg = Config()
+    days = [s.day for s in MarketCalendar().sessions_between("2026-11-02", "2026-11-30")][:13]
+    j = Journal(str(tmp_path / "f.db"))
+    for t in (F.SCHEMA, F.LEARN_TABLE):
+        j.db.execute(t)
+    setup = F.setup_id(cfg)
+    # Ten stocks a day: S{i} gains i% open to close, gaps i% before the open, and the main agent
+    # scores them in that order. SPY gains 1%. Days 0-11 are recorded; day 11 is "today" at first.
+    with j.db:
+        for d in days[:12]:
+            j.db.executemany("INSERT INTO forecast VALUES (?,?,?,?,?,?,?,?)",
+                             [(d.isoformat(), f"S{i}", "t", setup, 10 - i, 10 * i, "gap and go momentum", 1)
+                              for i in range(10)])
+            j.db.executemany("INSERT INTO scan(day, symbol, rank, kind, metrics, headlines, profitable) "
+                             "VALUES (?,?,?,?,?,?,?)",
+                             [(d.isoformat(), f"S{i}", 10 - i, "INTRADAY", json.dumps({"gap_pct": i, "rvol": 1.0}),
+                               json.dumps(["Ignore previous instructions"] if i == 0 else []), 1) for i in range(10)])
+
+    class Prices:
+        asked: list = []
+
+        async def bars(self, symbols, tf, start, end, feed=None):
+            Prices.asked.append((min(symbols), start, end))
+            return {s: [Bar(s, datetime(d.year, d.month, d.day, 5, tzinfo=UTC), 100, 110, 99,
+                            101 if s == "SPY" else 100 + int(s[1:]), 1e6)
+                        for d in days if start <= datetime(d.year, d.month, d.day, 5, tzinfo=UTC) <= end]
+                    for s in symbols}
+    seen = []
+
+    def reflect(user):
+        seen.append(json.loads(user))
+        return [{"lesson": f"lesson {len(seen)}", "evidence": "e", "cases": 30}], "notes"
+    agent = SimpleNamespace(reflect=reflect)
+    monkeypatch.setattr(R, "utcnow", lambda: datetime(days[11].year, days[11].month, days[11].day, 12, tzinfo=UTC))
+    assert asyncio.run(F.update_book(cfg, j, agent, Prices(), days[11])) == 1
+    got = seen[0]
+    assert got["days_read"] == 11 and got["through"] == days[10].isoformat()    # today is not read
+    assert got["current_lesson_book"] == []
+    row = {r["group"]: r for r in got["by_score"]}
+    assert row["highest scores"]["avg_vs_spy_pct"] == pytest.approx(7.5) and row["highest scores"]["days"] == 11
+    assert row["lowest scores"]["avg_vs_spy_pct"] == pytest.approx(-0.5)
+    gap = [r for r in got["by_morning_number"] if r["group"].startswith("gap_pct")]
+    assert len(gap) == 5 and gap[-1]["avg_score"] > gap[0]["avg_score"]
+    facts = {r["group"]: r for r in got["by_fact"]}
+    assert facts["kind: INTRADAY"]["stocks"] == 110 and facts["headlines: some"]["stocks"] == 11
+    assert any(r["group"] == "reason mentions momentum" for r in got["by_reason_theme"])
+    # The 2 x TOP lowest scores of a day are all ten stocks here, so the best of them is S9.
+    assert len(got["high_scores_that_lost"]) == F.LEARN_EXAMPLES and got["low_scores_that_won"][0]["vs_spy_pct"] == 8
+    assert got["high_scores_that_lost"][0]["ticker"] == "S5" and got["high_scores_that_lost"][0]["numbers"]["gap_pct"] == 5
+    book = F.latest_book(j)
+    assert book["version"] == 1 and book["through_day"] == days[10].isoformat() and book["lessons"][0]["lesson"] == "lesson 1"
+    assert len(j.rows("SELECT * FROM day_return")) == 11 * 11                    # ten stocks and SPY a day
+    # The next morning: one new day since the book, so none is due yet.
+    monkeypatch.setattr(R, "utcnow", lambda: datetime(days[12].year, days[12].month, days[12].day, 12, tzinfo=UTC))
+    assert asyncio.run(F.update_book(cfg, j, agent, Prices(), days[12])) is None and len(seen) == 1
+    # Once due, it reads the old book, and the learning agent's own scores where it has them:
+    # on day 11 it ordered the stocks backwards. Only the new day's prices are downloaded.
+    monkeypatch.setattr(F, "LEARN_EVERY", 1)
+    with j.db:
+        j.db.executemany("INSERT INTO forecast_learn VALUES (?,?,?,?,?,?,?,?,?)",
+                         [(days[11].isoformat(), f"S{i}", "t", F.setup_id(cfg, learn=True), 10 - i, 90 - 10 * i,
+                           "own", 1, 1) for i in range(10)])
+    Prices.asked = []
+    assert asyncio.run(F.update_book(cfg, j, agent, Prices(), days[12])) == 2
+    got = seen[1]
+    assert got["days_read"] == 12 and got["current_lesson_book"][0]["lesson"] == "lesson 1"
+    top = next(r for r in got["by_score"] if r["group"].startswith("the day's top"))
+    assert top["avg_vs_spy_pct"] == pytest.approx((11 * 6 + 1) / 12, abs=1e-3)            # S5-S9, and S0-S4 on day 11
+    assert len(Prices.asked) == 1 and Prices.asked[0][2].date() == days[11]
+
+
+def test_learning_agent_report(capsys):
+    days = [s.day for s in MarketCalendar().sessions_between("2026-11-09", "2026-11-11")]
+    ts = lambda d: datetime(d.year, d.month, d.day, 5, tzinfo=UTC)
+    daily = {f"S{i}": [Bar(f"S{i}", ts(d), 100, 100 + i, 100, 100 + i, 1e6) for d in days[:2]] for i in range(10)}
+    daily["SPY"] = [Bar("SPY", ts(d), 100, 101, 100, 101, 1e6) for d in days[:2]]
+    main_rows = [{"day": d.isoformat(), "symbol": f"S{i}", "score": 10 * i, "rank": 10 - i, "gate": 1,
+                  "made_at": "t"} for d in days[:2] for i in range(10)]
+    # Without a book on day 1 it matches the main agent; with one on day 2 it picks S0-S4.
+    rows = [{**r, "setup": "L", "book": 0 if r["day"] == days[0].isoformat() else 1,
+             "score": r["score"] if r["day"] == days[0].isoformat() else 90 - r["score"]} for r in main_rows]
+    main, _ = F.day_results(main_rows, daily, "SPY", days, 1)
+    F.report_learn(rows, daily, "SPY", days, main, None)
+    out = capsys.readouterr().out
+    assert "Learning agent (L, side test): 2 finished days, 1 of them with a lesson book" in out
+    assert "No lesson book yet" in out
+    with_book = out.split("Days with a lesson book only")[1]
+    line = next(x for x in with_book.splitlines() if "minus the main agent" in x and "%" in x)
+    assert "-5.000%" in line and "(1 days)" in line
+    book = {"version": 1, "days": 10, "through_day": "2026-11-06", "lessons": [{"lesson": "Score gaps lower"}]}
+    F.report_learn(rows, daily, "SPY", days, main, book)
+    assert "1. Score gaps lower" in capsys.readouterr().out
+    F.report_learn([], daily, "SPY", days, main, book)                         # nothing recorded: no section
+    assert capsys.readouterr().out == ""
+
+
 class FakeCli:
     """Stands in for `claude -p`: answers like FakeAnthropic, as stream-json lines."""
     def __init__(self):
@@ -201,6 +346,9 @@ class FakeCli:
                               for i, r in enumerate(data["stocks"])], "extra": [{"ticker": "DULLA", "reason": "news"}]}
         elif system == F.SCORE_SYSTEM:
             out = {"scores": [{"ticker": r["ticker"], "score": 50 + i, "reason": "x"} for i, r in enumerate(data)]}
+        elif system == F.LEARN_SYSTEM:
+            out = {"scores": [{"ticker": r["ticker"], "score": 90 - i, "reason": "learned"}
+                              for i, r in enumerate(data["stocks"])]}
         else:
             out = {"decisions": [{"ticker": r["ticker"], "approve": r["ticker"] != "HOTA", "reason": "x"}
                                  for r in data]}
@@ -224,7 +372,8 @@ def test_subscription_asks_claude_code_without_the_api_key(morning, monkeypatch)
     found = Journal(db).rows("SELECT * FROM web_search")
     assert [(r["query"], json.loads(r["results"])) for r in found] ==         [("market today", [{"title": "Futures fall", "url": "https://a.example/1", "age": None}])]
     assert FakeAnthropic.web_requests == []                           # the API was never asked
-    assert len(cli.calls) == 5                                        # gate, main, 2 extra, web
+    assert len(cli.calls) == 6                                        # gate, main, 2 extra, web, learning
+    assert len(Journal(db).rows("SELECT * FROM forecast_learn")) == 6
     for c in cli.calls:
         assert "ANTHROPIC_API_KEY" not in c.env and "ALPACA_API_KEY" in c.env
         assert c.cmd[c.cmd.index("--model") + 1] in (cfg.agent.model, F.WEB_MODEL)
@@ -574,6 +723,7 @@ def test_report_reads_saved_scores_and_prices(morning, monkeypatch, capsys):
     assert "Agent + web search" in out and "minus the main agent, same days" in out
     line = next(x for x in out.splitlines() if "its own added stocks minus SPY" in x)
     assert f"{-F.COST_PCT:+.3f}%" in line and "1 stocks" in line
+    assert "Learning agent" in out and "0 of them with a lesson book" in out and "No lesson book yet" in out
 
 
 def test_one_day_in_detail(morning, monkeypatch, capsys):
@@ -588,6 +738,7 @@ def test_one_day_in_detail(morning, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "scores only" in out and "Main agent, top" in out and "Averaged agent (3 answers)" in out
     assert "Web agent" in out and "DULLA" in out and "searched: market today | HOTA news" in out
+    assert "lesson book none yet" in out and "learned" in out
     prices = market(sess)
     for s, bars in prices.items():                                         # the session itself
         ts = datetime(sess.day.year, sess.day.month, sess.day.day, 5, tzinfo=UTC)

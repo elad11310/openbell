@@ -16,6 +16,7 @@ after the open is thrown away and a missed day stays missed.
 | Main agent | `forecast` | `claude-opus-5-5/medium/sub-f4f06432` | **The test.** The only one with a verdict. |
 | Averaged agent | `forecast` + `forecast_runs` | same as main | Side test: the main answer plus 2 more, averaged per stock. |
 | Web agent | `forecast_web`, `web_search` | `claude-opus-5-5/medium/sub-web-908215c0` | Side test: web search, may add up to 5 stocks. |
+| Learning agent (since 2026-12-18) | `forecast_learn`, `lesson_book`, `day_return` | `claude-opus-5-5/medium/sub-learn-d615cd4a` | Side test: the main question plus a lesson book rewritten every 5 days from past results. |
 
 Also kept: the morning numbers of every candidate (`scan`), the bid/ask spreads looked up for the
 entry/exit versions (`spread`), and each picked stock's industry (`industry`).
@@ -49,8 +50,11 @@ Before reading any result:
 - **Stocks without prices.** "stock-days without prices" should stay near 0.
 - **One setup only.** The header names the setup; other setups are listed as left out.
 - **Scores spread out.** Each day's scores should cover the range, not cluster at 50.
-- **All three agents answered.** `forecast`, `forecast_runs` (2 answers) and `forecast_web` have
-  rows for each recorded day.
+- **All four agents answered.** `forecast`, `forecast_runs` (2 answers), `forecast_web` and
+  `forecast_learn` have rows for each recorded day (`forecast_learn` from Dec 18).
+- **Lesson books on time.** `--lessons`: the first book after 10 finished days, then one about
+  every 5. Each lesson's evidence names a table row with at least 15 stocks; a lesson that cites
+  one stock or one day is a broken reflection.
 
 If the data is broken, stop and fix that first. No result from broken data counts.
 
@@ -94,6 +98,18 @@ candidates).
 - **Web agent.** Its rank correlation and top 5 minus the main agent's, and whether the stocks it
   adds itself beat SPY.
 
+- **Learning agent** (written Dec 17 2026, before its first day). "Learning agent" section.
+  - Judge it on **the days with a lesson book only** ("Days with a lesson book only"): before the
+    first book (expected on Dec 23, once the main setup has 10 finished days) it is just a fourth
+    answer to the main question. That leaves about 110 of the main test's 120 days; judge it at the same time as the main test, by the same two measures (rank
+    correlation and top 5 minus SPY), as a difference from the main agent with its t.
+  - Lessons help if that difference is positive with t of at least 2. Near zero means the lessons
+    change nothing; clearly negative means they teach it noise.
+  - Read the books (`--lessons`) at each interim look: lessons that flip from book to book are
+    noise; a lesson that survives several books with growing evidence is the interesting kind.
+  - The books themselves are input for the next version of the agent's instructions after day
+    120, whatever the verdict, but a lesson is a new idea until tested on new days.
+
 They never change the verdict. A side test that is clearly and steadily better than the main
 agent becomes the candidate for the next 120-day test.
 
@@ -132,7 +148,7 @@ If the agent ranks well, this shows the most practical way to trade it.
 
 ## 8. The trap of many numbers
 
-The report has dozens of numbers: 3 agents, 8 rules, 5 versions, 5 robustness checks. Among that
+The report has dozens of numbers: 4 agents, 8 rules, 5 versions, 5 robustness checks. Among that
 many, some will always look great by chance.
 
 - **Only the main test is a verdict.**

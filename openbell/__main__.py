@@ -163,7 +163,9 @@ def cmd_replay(args) -> int:
 def cmd_forward(args) -> int:
     """Forward test of the agent: save today's scores before the open, or show the results."""
     from .alpaca import FatalFeedError
-    from .forward import record, report, report_day
+    from .forward import record, report, report_day, show_lessons
+    if args.lessons:
+        return show_lessons(args.db)
     cfg = load_config(args.config)
     try:
         if args.day:
@@ -207,6 +209,7 @@ def main() -> int:
     f.add_argument("--report", action="store_true", help="show the results so far")
     f.add_argument("--dry-run", action="store_true", help="score now and save nothing")
     f.add_argument("--day", help="one recorded day in detail, YYYY-MM-DD (use with --report)")
+    f.add_argument("--lessons", action="store_true", help="every lesson book of the learning agent")
     f.add_argument("--db", default="forward.db")        # separate from the paper account
     f.set_defaults(fn=cmd_forward)
     args = ap.parse_args()

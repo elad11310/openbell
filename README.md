@@ -210,7 +210,7 @@ close. Scores go to `forward.db`; the paper account is not touched. Scores that
 arrive after the open are thrown away, and a missed day stays missed.
 
 `python -m openbell forward --report` shows the results so far, and `--dry-run` scores now and
-saves nothing. `--report --day 2026-12-11` shows one recorded day in detail: each agent's top 5 with
+saves nothing. `--lessons` lists the learning agent's lesson books. `--report --day 2026-12-11` shows one recorded day in detail: each agent's top 5 with
 scores, returns and reasons, the web agent's searches, the simple rules, and the day's best and
 worst candidates with the main agent's place for them (returns appear 20 minutes after the close). The pass test was fixed before day 1 and is judged once, on the first 120
 recorded days: the daily rank correlation between score and return needs t of at least 2, and
@@ -268,13 +268,31 @@ answer is noisy. On Dec 4 2026, 4 answers to the same input agreed at a rank cor
 0.60 on average and shared only 2 of their top 5. Averaging 3 should make any real skill about
 17% stronger; it cannot create skill. Extra cost about $0.34 a day.
 
+A learning agent (added on Dec 17 2026): the main agent's question plus a lesson book, saved to
+`forecast_learn` with its own setup name (`learn-`) and the version of the book it was given.
+Every 5 recorded days, once 10 days are finished, a reflection call reads how the scored stocks
+did against SPY on past days (up to 60): tables by score group, by each morning number (in 5
+groups), by kind, earnings, news, profitability and gate, and by the theme of the agent's reason,
+each with t over days; plus the 12 worst high scores and 12 best low scores as examples. It
+rewrites the book: at most 8 lessons, each about something known before the open and resting on
+at least 15 stocks (fewer are dropped by the code); an empty book is a valid answer. Books are
+kept in `lesson_book`, the returns it read in `day_return`. Only days before today whose session
+is over are read, so nothing comes from the future. It runs while the morning run waits, so it
+never delays the main test; if it is late, the learning agent uses the previous book. The main
+agent never sees the book, so the learning agent minus the main agent, on days with a book,
+measures the lessons alone. `python -m openbell forward --lessons` lists every book. Why
+lessons from many stocks and not from each miss: a single day's return is mostly noise, and a
+model asked why one stock fell will always find a story. A trial on 6 days (Dec 17) wrote no
+lessons and named the patterns to recheck, which is the intended behaviour.
+
 How the agents are asked (`TRANSPORT` in `forward.py`): since Dec 8 2026 through Claude Code
 without a screen (`claude -p`) on the user's Claude plan, not through the paid API. Each call
 replaces Claude Code's own instructions with the agent's, offers no tools (only web search for
 the web agent), runs in an empty folder and has `ANTHROPIC_API_KEY` removed, so the plan is used.
 The login is `CLAUDE_CODE_OAUTH_TOKEN` in `.env` (made once with `claude setup-token` in a normal
 terminal), or else the `claude /login` session. A morning (gate, 3 answers, web agent) used about
-10% of a Pro plan's 5-hour limit on Dec 7. Claude Code's web search is done by a small model that
+10% of a Pro plan's 5-hour limit on Dec 7; the learning agent adds one scoring call a day and a
+short reflection every 5 days. Claude Code's web search is done by a small model that
 summarises the results, so the web agent differs from the API one. The transport is part of the
 setup name (`sub-`): answers through the API and the plan never mix, and a failed call is a missed
 day, never retried through the other. `TRANSPORT = "api"` switches back.
